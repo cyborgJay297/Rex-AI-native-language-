@@ -1,4 +1,7 @@
-# REX v4.0.0 Testing, Fuzzing & Hardware Matrix
+# REX Testing, Fuzzing & Hardware Matrix
+
+> The host and assertion counts below are a historical v4.0.0 Linux snapshot.
+> Newer Windows and hosted CI evidence is recorded in [`checked.md`](../checked.md).
 
 ## Automated Test Suite (`make test`)
 - **Total:** 137 assertions (`tests/test_main.cpp` + `tests/test_v2.cpp` + `tests/test_v4.cpp`)

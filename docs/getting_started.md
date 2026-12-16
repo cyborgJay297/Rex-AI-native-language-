@@ -1,27 +1,47 @@
 # Getting Started with REX
 
-This guide gets REX running on Windows, then points you to a first program and
-the next lessons. REX is still new: the command-line runtime is usable, while
-some language and package features are limited or experimental. See
+This guide gets REX running on Windows, Linux, or macOS, then points you to a
+first program and the next lessons. REX is still new: the command-line runtime
+is usable, while some language and package features are limited or experimental.
+See
 [`language_spec.md`](language_spec.md) and [`testing_matrix.md`](testing_matrix.md)
 for implementation details.
 
-## Windows x64 installer
+## Pre-built release downloads
 
 Open the [REX GitHub Releases page](https://github.com/cyborgJay297/Rex-AI-native-language-/releases)
-and download `REX-<version>-Windows-x64.exe`. Run the installer and, if offered,
-select the option to add REX to your user PATH. Open a **new** PowerShell window
-and check:
+and choose the artifact for your operating system. The v4.1.0 release contains
+the Windows installer. The updated release workflow is configured to add
+Linux/macOS archives to future version-tagged releases.
+
+| Platform | Artifact |
+|---|---|
+| Windows x64 | `REX-<version>-Windows-x64.exe` |
+| Linux x86_64 | `REX-<version>-Linux-x86_64.tar.gz` |
+| macOS | `REX-<version>-macOS-<architecture>.tar.gz` |
+
+Run the Windows installer and, if offered, select the option to add REX to your
+user PATH. Open a **new** PowerShell window and check:
 
 ```powershell
 rex version
 rex help
 ```
 
-The installer is built for future version-tagged releases. If no installer is
-listed yet, use the source-build steps below. The release workflow does not
-code-sign the installer, so Windows may show an unknown-publisher or
-SmartScreen warning; download it only from the official Releases page.
+The Linux and macOS archives contain a `REX-<version>` directory. Extract it,
+then run the executable from its `bin` directory:
+
+```sh
+tar -xzf REX-<version>-Linux-x86_64.tar.gz
+./REX-<version>/bin/rex version
+```
+
+Use the matching macOS archive name in place of the Linux filename. The
+Windows installer and macOS archives are unsigned; Windows may show a
+SmartScreen warning, and macOS may warn that the app is from an unidentified
+developer. Download release files only from the official Releases page. The
+Linux/macOS artifacts have not yet been validated across a broad range of
+distributions or hardware.
 
 ## Build from source on Windows
 

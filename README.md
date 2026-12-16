@@ -2,7 +2,11 @@
 
 # REX Programming Language (v4.1.0)
 
+> **Status:** Early-stage, single-maintainer research language; not production-ready. The compiler, VM, tensor stack, and tests are implemented. GPU compute, full LSP support, and a remote package registry are partial or planned. See [the capability status](docs/status.md).
+
 **REX** (`.rex`) is an AI-native programming language, optimizing bytecode compiler, stack VM, tensor engine, deep learning framework, and package ecosystem implemented in **C++20**. Python is not required to build or run REX; the optional local HTTP/HTTPS integration tests use Python when available.
+
+**License:** Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for third-party and dataset attributions.
 
 ## Features in v4.1.0
 - **Compiler & Execution:** Lexer, recursive-descent parser, module loader, static semantic analyzer (`const`, `let`, `var`, types, mutability), tree-walk interpreter, optimizing bytecode compiler (constant folding + dead-code elimination), `.rexc` binary format with FNV-1a checksums, stack `BytecodeVM`, interactive debugger (`rex debug`), and native executable builder (`rex build`).
@@ -24,10 +28,12 @@ cmake --build build-cmake
 ctest --test-dir build-cmake --output-on-failure
 ```
 
-The CTest suite includes unit/integration tests and 10,000 deterministic fuzz inputs across five parser, bytecode, binary-loader, and manifest targets. Build with `-DREX_WERROR=ON` to treat compiler warnings as errors. Benchmarks are built by default as `build-cmake/rex_bench`.
+The CTest suite includes unit/integration tests and 10,000 deterministic fuzz rounds across five lexer/parser, JSON, bytecode, binary-loader, and manifest targets. Build with `-DREX_WERROR=ON` to treat compiler warnings as errors. Benchmarks are built by default as `build-cmake/rex_bench`.
 
-GitHub Actions runs this warning-as-error build and test suite on Windows and
-Ubuntu for every branch push and for pull requests targeting `main`.
+GitHub Actions runs warning-as-error builds and tests on Windows, Ubuntu, and
+macOS for every branch push and pull requests targeting `main`. Separate jobs
+run the suite with AddressSanitizer/UndefinedBehaviorSanitizer and run the
+fuzzer with a fixed 60-second budget.
 
 ## Quick CLI Usage
 
@@ -58,6 +64,7 @@ This is evidence that REX's data, training, evaluation, and model-persistence pa
 - `docs/tutorials.md` — guided learning path through the examples
 - `docs/cheat_sheet.md` — syntax and CLI quick reference
 - `docs/language_spec.md`
+- `docs/status.md` — implemented, partial, and planned capabilities
 - `docs/onnx_compatibility.md`
 - `docs/testing_matrix.md`
 - `docs/migration_v2_to_v4.md`
@@ -65,11 +72,12 @@ This is evidence that REX's data, training, evaluation, and model-persistence pa
 - `docs/gpu_and_dependencies.md`
 - `NOTICE` — bundled third-party and dataset attribution notices
 
-## Windows Installer
+## Release Downloads
 
-The Windows x64 installer will be named `REX-<version>-Windows-x64.exe` on the
-[GitHub Releases page](https://github.com/cyborgJay297/Rex-AI-native-language-/releases).
-New installers are built and attached automatically when a `v<version>` tag
-matching the CMake project version is published. Until the first installer
-release is available, follow
-[`docs/getting_started.md`](docs/getting_started.md) to build REX from source.
+The [GitHub Releases page](https://github.com/cyborgJay297/Rex-AI-native-language-/releases)
+currently has the Windows x64 installer for v4.1.0. Future matching
+`v<version>` releases are configured to include Linux/macOS tar archives as
+well. Those archives are unsigned and not yet tested across a broad range of
+distributions or hardware; consult each release's notes and use
+[`docs/getting_started.md`](docs/getting_started.md) to build from source if an
+artifact is incompatible.

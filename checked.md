@@ -55,7 +55,9 @@ These are verified implementation boundaries, not claims that the incomplete fea
 - `rex_unit_suite`: passed.
 - `rex_fuzz_suite`: passed, 10,000 deterministic fuzz inputs.
 - CTest result: 2/2 tests passed.
-- Latest CTest rerun: 2/2 passed in 121.76 seconds (`rex_unit_suite`: 26.95 s; `rex_fuzz_suite`: 94.70 s).
+- Latest local Windows CTest rerun: 2/2 passed in 88.19 seconds (`rex_unit_suite`: 23.89 s; `rex_fuzz_suite`: 64.17 s).
+- Timed fuzz CLI check: `rex_fuzz --duration-seconds 5` completed 739,753 deterministic rounds across all five targets; invalid duration input returned the expected usage error.
+- Default fuzz CLI check: completed 10,000 deterministic rounds across all five targets.
 - Build configuration confirmed `REX_WERROR=ON`; the latest build was up to date.
 - Native executable integration: passed.
 - CLI `rex version`: passed.
@@ -79,21 +81,21 @@ These are verified implementation boundaries, not claims that the incomplete fea
 - A timed run of the complete training, evaluation, save, and reload example took 6.284 seconds.
 - Scope: this is one seeded split of a small, well-known dataset. It demonstrates that this REX workflow ran successfully; it is not evidence of production readiness or general language understanding.
 
-### Documentation and Windows installer
+### Documentation and release packaging
 
 - Added `docs/getting_started.md`, `docs/tutorials.md`, and `docs/cheat_sheet.md`, and linked them from the README.
 - Added a top-level `NOTICE` for Apache-licensed REX/OpenSSL and the CC BY 4.0 Iris dataset; the Windows package includes upstream OpenSSL and MinGW runtime license files when supplied by the toolchain.
 - Updated the GPU/dependency guide to use the current CMake options and state the implemented backend boundaries.
 - Added CMake install/CPack rules that include REX, the docs, examples, and Windows runtime DLL dependencies. The staged executable ran successfully with the staged DLLs.
 - CPack ZIP packaging succeeded; the extracted package's `rex.exe version` ran successfully. The archive includes `NOTICE` and third-party license texts, and excludes the user-provided `examples/testm.json`.
-- Added `.github/workflows/release-windows.yml`: it builds/tests Windows x64, creates an NSIS installer, and attaches it to matching `v<project-version>` releases.
-- NSIS installer generation was not run locally: NSIS was absent, and the Chocolatey install attempt could not write to its machine-wide install directory. The hosted release workflow has an NSIS installation step, but has not yet run or published an installer.
+- The hosted `v4.1.0` release workflow passed Windows build/tests, NSIS packaging, and release upload.
+- Downloaded and smoke-tested `REX-4.1.0-Windows-x64.exe`: SHA-256 `7b703932ce18362c94a4edbbe785bc6aea39a6e9808dd30d16296d41487abaa5`. Installed to a temporary directory, verified the executable/runtime/docs/licenses, ran `rex version`, `rex check`, and `rex run examples\\hello.rex`, then uninstalled. The local original installer was unchanged; the silent install did not change the user PATH.
 
-### Remaining repository state
+### Continuous integration status
 
-- Source changes are present in the worktree.
-- Build products are in `build-cmake/`.
-- No CTest failure remains in the verified Windows configuration. The actual NSIS installer and hosted release workflow still need their first CI run.
+- The Windows and Ubuntu CI workflow was merged to `main` through PR #2; both hosted jobs passed. The Ubuntu run exposed two POSIX compilation/linkage errors, which were fixed before merge.
+- The current CI extension adds macOS, ASan/UBSan, and a timed fuzz job. Its hosted results must be checked before claiming those configurations passed.
+- Multi-platform Linux/macOS release archives are configured in `.github/workflows/release.yml`; they have not yet been published or broadly tested on clean machines.
 
 ## Evidence Limits
 

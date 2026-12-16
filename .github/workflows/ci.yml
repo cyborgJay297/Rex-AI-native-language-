@@ -13,32 +13,31 @@ permissions:
   contents: read
 
 jobs:
-  ubuntu:
-    runs-on: ubuntu-latest
+  build:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install Ubuntu build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libssl-dev
 
-      - name: Build and test
-        run: |
-          cmake -S . -B build-cmake -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DREX_BUILD_TESTS=ON \
-            -DREX_BUILD_BENCHMARKS=OFF \
-            -DREX_WERROR=ON
-          cmake --build build-cmake
-          ctest --test-dir build-cmake --output-on-failure
-
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja openssl@3
 
       - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
         with:
           msystem: UCRT64
           update: true
@@ -48,7 +47,22 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-openssl
 
-      - name: Build and test
+      - name: Build and test (Linux and macOS)
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          fi
+          cmake -S . -B build-cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREX_BUILD_TESTS=ON \
+            -DREX_BUILD_BENCHMARKS=OFF \
+            -DREX_WERROR=ON
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure
+
+      - name: Build and test (Windows)
+        if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
           cmake -S . -B build-cmake -G Ninja \
@@ -58,3 +72,50 @@ jobs:
             -DREX_WERROR=ON
           cmake --build build-cmake
           ctest --test-dir build-cmake --output-on-failure
+
+  sanitizers:
+    name: AddressSanitizer and UndefinedBehaviorSanitizer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libssl-dev
+
+      - name: Build with ASan and UBSan
+        run: |
+          cmake -S . -B build-cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREX_BUILD_TESTS=ON \
+            -DREX_BUILD_BENCHMARKS=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DREX_WERROR=ON
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure
+
+  timed-fuzz:
+    name: Timed fuzz run (60 seconds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libssl-dev
+
+      - name: Build fuzz target
+        run: |
+          cmake -S . -B build-cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREX_BUILD_TESTS=ON \
+            -DREX_BUILD_BENCHMARKS=OFF \
+            -DREX_WERROR=ON
+          cmake --build build-cmake --target rex_fuzz
+
+      - name: Fuzz for a fixed time budget
+        run: ./build-cmake/rex_fuzz --duration-seconds 60
