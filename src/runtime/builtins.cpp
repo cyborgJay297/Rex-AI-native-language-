@@ -4,6 +4,7 @@
 #include "runtime/nn.hpp"
 #include "runtime/persist.hpp"
 #include "runtime/tensor.hpp"
+#include "runtime/int_math.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -225,7 +226,13 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
     // --- Scalar Math Builtins ---
     def("abs", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1 || !args[0].is_number()) throw RuntimeError("abs() expects 1 numeric argument");
-        if (args[0].is_int()) return Value(std::abs(std::get<int64_t>(args[0].data)));
+        if (args[0].is_int()) {
+            int64_t result = 0;
+            if (!checked_i64_abs(std::get<int64_t>(args[0].data), result)) {
+                throw RuntimeError("Integer overflow in abs()");
+            }
+            return Value(result);
+        }
         return Value(std::abs(std::get<double>(args[0].data)));
     });
 

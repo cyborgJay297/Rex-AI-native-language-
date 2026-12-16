@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -79,6 +80,13 @@ int cmd_version() {
 }
 
 int cmd_new(const std::string& name) {
+    if (name.empty() ||
+        !std::all_of(name.begin(), name.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '_' || c == '-';
+        })) {
+        std::cerr << "error: project name must contain only letters, digits, '_' or '-'\n";
+        return 1;
+    }
     fs::path root(name);
     if (fs::exists(root)) {
         std::cerr << "error: directory '" << name << "' already exists\n";
@@ -132,6 +140,11 @@ int compile_frontend(const std::string& path,
 }
 
 int cmd_fmt(const std::string& path) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec) || ec) {
+        std::cerr << "error: '" << path << "' is not a regular file\n";
+        return 1;
+    }
     std::ifstream in(path);
     if (!in) {
         std::cerr << "error: could not open file '" << path << "'\n";
@@ -249,31 +262,92 @@ int cmd_lsp() {
         std::string body = msg.stringify();
         std::cout << "Content-Length: " << body.size() << "\r\n\r\n" << body << std::flush;
     };
+    auto send_error = [&send_lsp](const rex::JsonValue& id, int64_t code, const std::string& message) {
+        rex::JsonObject err;
+        err["code"] = rex::JsonValue(code);
+        err["message"] = rex::JsonValue(message);
+        rex::JsonObject response;
+        response["jsonrpc"] = rex::JsonValue("2.0");
+        response["id"] = id;
+        response["error"] = rex::JsonValue(std::move(err));
+        send_lsp(rex::JsonValue(std::move(response)));
+    };
 
-    std::string header;
-    while (std::getline(std::cin, header)) {
-        if (!header.empty() && header.back() == '\r') header.pop_back();
-        if (header.rfind("Content-Length:", 0) != 0) continue;
+    constexpr size_t kMaxHeaderLines = 64;
+    constexpr size_t kMaxHeaderBytes = 8192;
+    constexpr size_t kMaxMessageBytes = 16u * 1024u * 1024u;
+    while (std::cin) {
         size_t len = 0;
-        try {
-            unsigned long long parsed = std::stoull(header.substr(15));
-            if (parsed > 16u * 1024u * 1024u) break;
-            len = static_cast<size_t>(parsed);
-        } catch (const std::exception&) {
+        size_t header_bytes = 0;
+        size_t header_lines = 0;
+        bool have_length = false;
+        bool header_complete = false;
+        bool malformed_header = false;
+        std::string header;
+        while (std::getline(std::cin, header)) {
+            if (!header.empty() && header.back() == '\r') header.pop_back();
+            header_bytes += header.size() + 2;
+            if (header.empty()) {
+                header_complete = true;
+                break;
+            }
+            if (++header_lines > kMaxHeaderLines || header_bytes > kMaxHeaderBytes) {
+                malformed_header = true;
+                break;
+            }
+            if (header.rfind("Content-Length:", 0) != 0) continue;
+            if (have_length) {
+                malformed_header = true;
+                break;
+            }
+            std::string value = header.substr(15);
+            size_t first = value.find_first_not_of(" \t");
+            if (first == std::string::npos) {
+                malformed_header = true;
+                break;
+            }
+            size_t parsed = 0;
+            for (size_t i = first; i < value.size(); ++i) {
+                const unsigned char c = static_cast<unsigned char>(value[i]);
+                if (!std::isdigit(c) || parsed > (kMaxMessageBytes / 10)) {
+                    malformed_header = true;
+                    break;
+                }
+                parsed = parsed * 10 + static_cast<size_t>(c - '0');
+                if (parsed > kMaxMessageBytes) {
+                    malformed_header = true;
+                    break;
+                }
+            }
+            if (malformed_header) break;
+            len = parsed;
+            have_length = true;
+        }
+        if (malformed_header || !header_complete || !have_length) {
+            send_error(rex::JsonValue(nullptr), -32700, "Invalid Content-Length framing");
             break;
         }
-        std::string blank;
-        std::getline(std::cin, blank);
+
         std::string body(len, '\0');
         std::cin.read(body.data(), static_cast<std::streamsize>(len));
         if (!std::cin) break;
 
-        rex::JsonValue req = rex::JsonValue::parse(body);
-        if (!req.is_object()) continue;
+        rex::JsonValue req;
+        try {
+            req = rex::JsonValue::parse(body);
+        } catch (const std::exception&) {
+            send_error(rex::JsonValue(nullptr), -32700, "Parse error");
+            continue;
+        }
+        if (!req.is_object()) {
+            send_error(rex::JsonValue(nullptr), -32600, "Invalid request");
+            continue;
+        }
         const auto& obj = std::get<rex::JsonObject>(req.data);
         std::string method = (obj.count("method") && obj.at("method").is_string()) ? std::get<std::string>(obj.at("method").data) : "";
 
         if (method == "initialize") {
+            if (!obj.count("id")) continue;
             rex::JsonObject caps;
             caps["textDocumentSync"] = rex::JsonValue(int64_t(1));
             rex::JsonObject res;
@@ -284,6 +358,7 @@ int cmd_lsp() {
             resp["result"] = rex::JsonValue(res);
             send_lsp(rex::JsonValue(resp));
         } else if (method == "shutdown") {
+            if (!obj.count("id")) continue;
             rex::JsonObject resp;
             resp["jsonrpc"] = rex::JsonValue(std::string("2.0"));
             if (obj.count("id")) resp["id"] = obj.at("id");
@@ -291,6 +366,8 @@ int cmd_lsp() {
             send_lsp(rex::JsonValue(resp));
         } else if (method == "exit") {
             break;
+        } else if (obj.count("id")) {
+            send_error(obj.at("id"), -32601, "Method not found");
         }
     }
     return 0;
@@ -384,9 +461,27 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
     argv = {argv.front()};
     fs::path source_include = fs::absolute("src");
     fs::path self_exe = rex::platform::executable_path();
-    if (!self_exe.empty()) {
-        fs::path exe_source = self_exe.parent_path().parent_path() / "src";
-        if (fs::is_directory(exe_source)) source_include = exe_source;
+    std::vector<fs::path> search_roots;
+    auto add_ancestor_roots = [&search_roots](fs::path path) {
+        std::error_code ec;
+        path = fs::weakly_canonical(path, ec);
+        if (ec) return;
+        while (!path.empty()) {
+            search_roots.push_back(path);
+            fs::path parent = path.parent_path();
+            if (parent == path) break;
+            path = std::move(parent);
+        }
+    };
+    add_ancestor_roots(fs::current_path());
+    if (!self_exe.empty()) add_ancestor_roots(self_exe.parent_path());
+    for (const auto& root : search_roots) {
+        std::error_code ec;
+        fs::path candidate = root / "src";
+        if (fs::is_regular_file(candidate / "vm" / "bytecode.hpp", ec)) {
+            source_include = std::move(candidate);
+            break;
+        }
     }
     argv.insert(argv.end(), {"-std=c++20", "-O2", "-I" + source_include.string(), tmp_cpp.string()});
 
@@ -394,14 +489,16 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
     // fallback for Makefile builds.
     size_t objs_added = 0;
     bool linked_core_library = false;
-    std::vector<fs::path> core_candidates = {
-             fs::path("build-cmake") / "librex_core.a",
-             fs::path("build") / "librex_core.a",
-             fs::path("build-cmake") / "rex_core.lib",
-             fs::path("build") / "rex_core.lib"};
+    std::vector<fs::path> core_candidates;
     if (!self_exe.empty()) {
-        core_candidates.insert(core_candidates.begin(), self_exe.parent_path() / "librex_core.a");
-        core_candidates.insert(core_candidates.begin(), self_exe.parent_path() / "rex_core.lib");
+        core_candidates.push_back(self_exe.parent_path() / "librex_core.a");
+        core_candidates.push_back(self_exe.parent_path() / "rex_core.lib");
+    }
+    for (const auto& root : search_roots) {
+        core_candidates.push_back(root / "build-cmake" / "librex_core.a");
+        core_candidates.push_back(root / "build" / "librex_core.a");
+        core_candidates.push_back(root / "build-cmake" / "rex_core.lib");
+        core_candidates.push_back(root / "build" / "rex_core.lib");
     }
     for (const fs::path& candidate : core_candidates) {
         std::error_code ec;
@@ -557,13 +654,18 @@ int main(int argc, char** argv) {
         rex::DiagnosticEngine diags;
         rex::ModuleGraph graph;
         if (compile_frontend(path, diags, graph, true) != 0) return 1;
-        rex::BytecodeCompiler bc_comp;
-        rex::BytecodeProgram prog = bc_comp.compile_graph(graph);
-        rex::save_rexc(prog, out_path);
-        std::cout << "Compiled " << path << " -> " << out_path
-                  << " (" << prog.code.size() << " ops, folded_constants=" << prog.folded_constants
-                  << ", eliminated_dead_ops=" << prog.eliminated_dead_ops << ")\n";
-        return 0;
+        try {
+            rex::BytecodeCompiler bc_comp;
+            rex::BytecodeProgram prog = bc_comp.compile_graph(graph);
+            rex::save_rexc(prog, out_path);
+            std::cout << "Compiled " << path << " -> " << out_path
+                      << " (" << prog.code.size() << " ops, folded_constants=" << prog.folded_constants
+                      << ", eliminated_dead_ops=" << prog.eliminated_dead_ops << ")\n";
+            return 0;
+        } catch (const std::exception& ex) {
+            std::cerr << "bytecode error: " << ex.what() << "\n";
+            return 1;
+        }
     }
 
     if (cmd == "build") {
@@ -651,10 +753,11 @@ int main(int argc, char** argv) {
                 if (val.empty()) continue;
                 try {
                     long long d = std::stoll(val);
-                    if (d < 0) throw std::invalid_argument("negative");
+                    if (d < 1 || d > rex::Interpreter::kMaxCallDepth) throw std::invalid_argument("out of range");
                     interp.set_max_call_depth(static_cast<uint32_t>(d));
                 } catch (const std::exception&) {
-                    std::cerr << "error: --max-depth expects a non-negative integer, got '" << val << "'\n";
+                    std::cerr << "error: --max-depth expects an integer from 1 to "
+                              << rex::Interpreter::kMaxCallDepth << ", got '" << val << "'\n";
                     return 2;
                 }
             }

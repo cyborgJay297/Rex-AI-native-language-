@@ -109,3 +109,18 @@ These are verified implementation boundaries, not claims that the incomplete fea
 - The 10,000-input fuzz run is bounded and deterministic; it does not cover every possible input.
 - CTest results are evidence for the registered tests only. Optional GPU compute backends were not exercised on hardware.
 - The Iris score is from a single 30-row test split and should not be generalized beyond this demo.
+
+## Repository Issue Follow-up
+
+The following checks apply to the current working tree, not yet to a published release:
+
+- Fixed CLI and compiler boundaries: invalid project/path handling, scalar AST rendering, unsupported bytecode compilation reported as an error, bounded `--max-depth`, and relocation-aware discovery of source headers and the core library for `rex build`.
+- Added parser/type/runtime protections: out-of-range numeric literals, parser and JSON nesting, `T[]` and `map<str, V>` annotations, map key/value indexing checks, checked integer arithmetic, and cycle-safe `Value::to_string()` / `json_stringify()`.
+- Hardened runtime edges: empty dataset splits and losses, invalid convolution stride/padding, WAV chunk bounds, JSONL numeric field validation, batch-normalization argument/shape validation, and incomplete HTTP response handling.
+- Restored autograd paths through contiguous copies, transpose, slice, `sum_axis`, batch normalization, concatenation, stacking, and multi-head attention; disabled gradient mode now avoids attaching operation graphs.
+- Fixed VM block/loop scoping, nested-function loop state, comparison validation, and bounded call frames.
+- Local verification for this working tree: `REX_WERROR=ON` CMake build passed; CTest passed both `rex_unit_suite` and `rex_fuzz_suite`; a `rex build` invocation from the system temporary directory produced and ran a standalone executable.
+- Re-ran `build-cmake\rex.exe run examples\train_xor.rex`: loss decreased from `0.256097` to `0.000167776`; reloaded predictions were `[0.00786192, 0.986646, 0.986029, 0.0153547]`.
+- Added focused regressions for the above. Current checks do not establish Linux/macOS or sanitizer results for these unpushed edits.
+- The GCC 13.3 warning report was not reproduced in the available Windows GCC 16.2.0 build. `rex fmt` remains a basic line-oriented formatter; this pass only hardened its path handling and does not claim a syntax-aware formatter.
+- The repository has no continuous production deployment target: release packaging is tag-triggered. No release tag or live deployment was created by this local verification.

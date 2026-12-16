@@ -17,6 +17,7 @@ enum class TypeKind {
     F64,
     Str,
     Array,
+    Map,
     Tensor,
     Function,
     Model,
@@ -54,6 +55,7 @@ struct Type {
 
     static TypePtr make(TypeKind k);
     static TypePtr make_array(TypePtr elem);
+    static TypePtr make_map(TypePtr value);
     static TypePtr make_tensor(std::string dtype, std::vector<std::string> shape);
     static TypePtr make_function(std::vector<TypePtr> params, TypePtr ret);
     static TypePtr make_struct(std::string name, std::unordered_map<std::string, TypePtr> fields);

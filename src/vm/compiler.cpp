@@ -1,4 +1,5 @@
 #include "vm/compiler.hpp"
+#include "runtime/int_math.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -25,7 +26,11 @@ ConstVal try_eval_const(const Expr* e) {
     if (auto* sl = dynamic_cast<const StringLitExpr*>(e)) return {ConstVal::Kind::Str, 0, 0.0, false, sl->value};
     if (auto* un = dynamic_cast<const UnaryExpr*>(e)) {
         auto v = try_eval_const(un->operand.get());
-        if (un->op == "-" && v.kind == ConstVal::Kind::Int) return {ConstVal::Kind::Int, -v.i, 0.0, false, ""};
+        if (un->op == "-" && v.kind == ConstVal::Kind::Int) {
+            int64_t result = 0;
+            if (checked_i64_neg(v.i, result)) return {ConstVal::Kind::Int, result, 0.0, false, ""};
+            return {};
+        }
         if (un->op == "-" && v.kind == ConstVal::Kind::Float) return {ConstVal::Kind::Float, 0, -v.f, false, ""};
         if (un->op == "!" && v.kind == ConstVal::Kind::Bool) return {ConstVal::Kind::Bool, 0, 0.0, !v.b, ""};
     }
@@ -33,11 +38,17 @@ ConstVal try_eval_const(const Expr* e) {
         auto l = try_eval_const(bin->left.get());
         auto r = try_eval_const(bin->right.get());
         if (l.kind == ConstVal::Kind::Int && r.kind == ConstVal::Kind::Int) {
-            if (bin->op == "+") return {ConstVal::Kind::Int, l.i + r.i, 0.0, false, ""};
-            if (bin->op == "-") return {ConstVal::Kind::Int, l.i - r.i, 0.0, false, ""};
-            if (bin->op == "*") return {ConstVal::Kind::Int, l.i * r.i, 0.0, false, ""};
-            if (bin->op == "/" && r.i != 0) return {ConstVal::Kind::Int, l.i / r.i, 0.0, false, ""};
-            if (bin->op == "%" && r.i != 0) return {ConstVal::Kind::Int, l.i % r.i, 0.0, false, ""};
+            int64_t result = 0;
+            if (bin->op == "+" && checked_i64_add(l.i, r.i, result))
+                return {ConstVal::Kind::Int, result, 0.0, false, ""};
+            if (bin->op == "-" && checked_i64_sub(l.i, r.i, result))
+                return {ConstVal::Kind::Int, result, 0.0, false, ""};
+            if (bin->op == "*" && checked_i64_mul(l.i, r.i, result))
+                return {ConstVal::Kind::Int, result, 0.0, false, ""};
+            if (bin->op == "/" && checked_i64_div(l.i, r.i, result))
+                return {ConstVal::Kind::Int, result, 0.0, false, ""};
+            if (bin->op == "%" && checked_i64_mod(l.i, r.i, result))
+                return {ConstVal::Kind::Int, result, 0.0, false, ""};
             if (bin->op == "==") return {ConstVal::Kind::Bool, 0, 0.0, l.i == r.i, ""};
             if (bin->op == "!=") return {ConstVal::Kind::Bool, 0, 0.0, l.i != r.i, ""};
             if (bin->op == "<") return {ConstVal::Kind::Bool, 0, 0.0, l.i < r.i, ""};
@@ -69,6 +80,9 @@ ConstVal try_eval_const(const Expr* e) {
 class CompilerImpl {
 public:
     BytecodeProgram prog;
+    using NameScope = std::unordered_map<std::string, std::string>;
+    std::vector<NameScope> name_scopes_;
+    uint64_t binding_seq_ = 0;
 
     // REX-v4.1.0 P2: loop patch lists. `break` jumps target the end of the
     // innermost enclosing loop; `continue` targets its back-edge. Both are
@@ -80,6 +94,23 @@ public:
     std::vector<BreakList> active_breaks_;
     std::vector<uint32_t> active_continues_;
     uint32_t loop_seq_ = 0;
+
+    std::string declare_name(const std::string& name) {
+        if (name_scopes_.empty()) name_scopes_.emplace_back();
+        std::string emitted = name_scopes_.size() == 1
+            ? name
+            : name + "$" + std::to_string(binding_seq_++);
+        name_scopes_.back()[name] = emitted;
+        return emitted;
+    }
+
+    std::string resolve_name(const std::string& name) const {
+        for (auto scope = name_scopes_.rbegin(); scope != name_scopes_.rend(); ++scope) {
+            auto it = scope->find(name);
+            if (it != scope->end()) return it->second;
+        }
+        return name;
+    }
 
     uint32_t emit(OpCode op, uint32_t a = 0, uint32_t b = 0, int32_t line = 0) {
         prog.code.push_back({op, a, b, line});
@@ -127,7 +158,7 @@ public:
         } else if (dynamic_cast<const NullLitExpr*>(e)) {
             emit(OpCode::LOAD_NULL, 0, 0, line);
         } else if (auto* id = dynamic_cast<const IdentExpr*>(e)) {
-            emit(OpCode::LOAD_VAR, prog.add_name(id->name), 0, line);
+            emit(OpCode::LOAD_VAR, prog.add_name(resolve_name(id->name)), 0, line);
         } else if (auto* arr = dynamic_cast<const ArrayLitExpr*>(e)) {
             for (const auto& el : arr->elements) compile_expr(el.get());
             emit(OpCode::MAKE_ARRAY, static_cast<uint32_t>(arr->elements.size()), 0, line);
@@ -204,14 +235,21 @@ public:
 
     // Returns true if block unconditionally returns
     bool compile_block(const BlockStmt* blk) {
+        name_scopes_.emplace_back();
         bool terminated = false;
-        for (const auto& st : blk->statements) {
-            if (terminated) {
-                ++prog.eliminated_dead_ops;
-                continue;
+        try {
+            for (const auto& st : blk->statements) {
+                if (terminated) {
+                    ++prog.eliminated_dead_ops;
+                    continue;
+                }
+                if (compile_stmt(st.get())) terminated = true;
             }
-            if (compile_stmt(st.get())) terminated = true;
+        } catch (...) {
+            name_scopes_.pop_back();
+            throw;
         }
+        name_scopes_.pop_back();
         return terminated;
     }
 
@@ -222,13 +260,13 @@ public:
 
         if (auto* ls = dynamic_cast<const LetStmt*>(s)) {
             compile_expr(ls->initializer.get());
-            emit(OpCode::DEFINE_VAR, prog.add_name(ls->name), 0, line);
+            emit(OpCode::DEFINE_VAR, prog.add_name(declare_name(ls->name)), 0, line);
         } else if (auto* vs = dynamic_cast<const VarStmt*>(s)) {
             compile_expr(vs->initializer.get());
-            emit(OpCode::DEFINE_VAR, prog.add_name(vs->name), 1, line);
+            emit(OpCode::DEFINE_VAR, prog.add_name(declare_name(vs->name)), 1, line);
         } else if (auto* as = dynamic_cast<const AssignStmt*>(s)) {
             compile_expr(as->value.get());
-            emit(OpCode::STORE_VAR, prog.add_name(as->name), 0, line);
+            emit(OpCode::STORE_VAR, prog.add_name(resolve_name(as->name)), 0, line);
         } else if (auto* ias = dynamic_cast<const IndexAssignStmt*>(s)) {
             compile_expr(ias->target.get());
             compile_expr(ias->index.get());
@@ -302,14 +340,14 @@ public:
             //   <body>
             //   JUMP top
             // end:
-            const std::string it_name = "__rex_iterable_" + std::to_string(loop_seq_);
-            const std::string idx_name = "__rex_index_" + std::to_string(loop_seq_);
-            const uint32_t my_seq = loop_seq_++;
-
             compile_expr(fs->iterable.get());
-            // DEFINE_VAR operand b is the *mutable* flag (1 == mutable, matching
-            // VarStmt), so it must be 1 here: STORE_VAR below advances this
-            // hidden slot and the VM enforces mutability at runtime.
+            name_scopes_.emplace_back();
+            const std::string it_name = "$__rex_iterable_" + std::to_string(loop_seq_);
+            const std::string idx_name = "$__rex_index_" + std::to_string(loop_seq_);
+            const uint32_t my_seq = loop_seq_++;
+            const std::string loop_var_name = declare_name(fs->var_name);
+
+            // Hidden index state is mutable because STORE_VAR advances it.
             emit(OpCode::DEFINE_VAR, prog.add_name(it_name), 1, line);
             emit(OpCode::LOAD_CONST, prog.add_const_int(0), 0, line);
             emit(OpCode::DEFINE_VAR, prog.add_name(idx_name), 1, line);
@@ -335,7 +373,7 @@ public:
             // value we still hold. To avoid an extra opcode we store the index
             // first using a duplicate of it rather than of `elem`:
             //   [idx', elem] -> DEFINE_VAR v   (pops elem, v: int) -> [idx']
-            emit(OpCode::DEFINE_VAR, prog.add_name(fs->var_name), 1, line);
+            emit(OpCode::DEFINE_VAR, prog.add_name(loop_var_name), 0, line);
             // Persist idx' for the next iteration: STORE_VAR needs the value on
             // top, and it is already there.
             emit(OpCode::STORE_VAR, prog.add_name(idx_name), 0, line);
@@ -355,6 +393,7 @@ public:
             const uint32_t loop_end = static_cast<uint32_t>(prog.code.size());
             patch_jump(jend, loop_end);
             for (uint32_t b : breaks) patch_jump(b, loop_end);
+            name_scopes_.pop_back();
             // The index slot is intentionally left defined; it is namespaced and
             // invisible to user code, and dropping it would break `continue`
             // paths that still need it.
@@ -374,9 +413,27 @@ public:
             uint32_t skip_jmp = emit(OpCode::JUMP, 0, 0, line);
             BcFunction bf;
             bf.name = fn->name;
-            for (const auto& p : fn->params) bf.params.push_back(p.name);
+            auto enclosing_names = std::move(name_scopes_);
+            name_scopes_.clear();
+            name_scopes_.emplace_back();
+            for (const auto& p : fn->params) bf.params.push_back(declare_name(p.name));
             bf.entry_ip = static_cast<uint32_t>(prog.code.size());
-            bool ret = compile_block(fn->body.get());
+            auto enclosing_breaks = std::move(active_breaks_);
+            auto enclosing_continues = std::move(active_continues_);
+            active_breaks_.clear();
+            active_continues_.clear();
+            bool ret = false;
+            try {
+                ret = compile_block(fn->body.get());
+            } catch (...) {
+                active_breaks_ = std::move(enclosing_breaks);
+                active_continues_ = std::move(enclosing_continues);
+                name_scopes_ = std::move(enclosing_names);
+                throw;
+            }
+            active_breaks_ = std::move(enclosing_breaks);
+            active_continues_ = std::move(enclosing_continues);
+            name_scopes_ = std::move(enclosing_names);
             if (!ret) {
                 emit(OpCode::LOAD_NULL, 0, 0, line);
                 emit(OpCode::RETURN, 0, 0, line);
@@ -415,6 +472,7 @@ public:
 
 BytecodeProgram BytecodeCompiler::compile_program(const Program& prog) {
     CompilerImpl impl;
+    impl.name_scopes_.emplace_back();
     for (const auto& st : prog.statements) {
         impl.compile_stmt(st.get());
     }

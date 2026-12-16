@@ -179,8 +179,14 @@ void register_v4_builtins(std::shared_ptr<Environment> globals) {
             throw RuntimeError("dataset_load_jsonl(path, feature_keys, label_key?)");
         }
         std::vector<std::string> fkeys;
-        for (const auto& v : *std::get<ArrayPtr>(args[1].data)) fkeys.push_back(v.to_string());
-        std::string lkey = (args.size() == 3 && args[2].is_string()) ? std::get<std::string>(args[2].data) : "";
+        for (const auto& v : *std::get<ArrayPtr>(args[1].data)) {
+            if (!v.is_string()) throw RuntimeError("dataset_load_jsonl feature keys must be strings");
+            fkeys.push_back(std::get<std::string>(v.data));
+        }
+        if (args.size() == 3 && !args[2].is_string()) {
+            throw RuntimeError("dataset_load_jsonl label_key must be a string");
+        }
+        std::string lkey = args.size() == 3 ? std::get<std::string>(args[2].data) : "";
         return Value(dataset_load_jsonl(std::get<std::string>(args[0].data), fkeys, lkey));
     });
 

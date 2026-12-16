@@ -8,12 +8,14 @@
 #include <openssl/x509v3.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -38,6 +40,30 @@ bool looks_like_ip_literal(const std::string& host);
 std::string to_lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+bool has_complete_content_length_response(const std::string& raw) {
+    const size_t header_end = raw.find("\r\n\r\n");
+    if (header_end == std::string::npos) return false;
+    std::istringstream headers(raw.substr(0, header_end));
+    std::string line;
+    std::optional<size_t> content_length;
+    while (std::getline(headers, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos || to_lower(line.substr(0, colon)) != "content-length") continue;
+        if (content_length) return false;
+        std::string value = line.substr(colon + 1);
+        const size_t first = value.find_first_not_of(" \t");
+        const size_t last = value.find_last_not_of(" \t");
+        if (first == std::string::npos) return false;
+        value = value.substr(first, last - first + 1);
+        size_t parsed = 0;
+        const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+        if (ec != std::errc{} || end != value.data() + value.size()) return false;
+        content_length = parsed;
+    }
+    return content_length && raw.size() - (header_end + 4) == *content_length;
 }
 
 ParsedUrl parse_url(const std::string& raw) {
@@ -122,28 +148,48 @@ int connect_tcp(const std::string& host, const std::string& port, int timeout_ms
 std::string decode_chunked(const std::string& raw) {
     std::string out;
     size_t pos = 0;
-    while (pos < raw.size()) {
+    while (true) {
         size_t line_end = raw.find("\r\n", pos);
-        if (line_end == std::string::npos) break;
+        if (line_end == std::string::npos) {
+            throw std::runtime_error("Malformed chunked HTTP response: missing chunk size terminator");
+        }
         std::string size_str = raw.substr(pos, line_end - pos);
         auto semi = size_str.find(';');
         if (semi != std::string::npos) size_str = size_str.substr(0, semi);
+        if (size_str.empty() || !std::all_of(size_str.begin(), size_str.end(), [](unsigned char c) {
+                return std::isxdigit(c) != 0;
+            })) {
+            throw std::runtime_error("Malformed chunked HTTP response: invalid chunk size");
+        }
         size_t chunk_len = 0;
-        try {
-            chunk_len = std::stoul(size_str, nullptr, 16);
-        } catch (...) {
-            throw std::runtime_error("Malformed chunked HTTP response");
+        auto [parsed_end, parse_error] = std::from_chars(size_str.data(), size_str.data() + size_str.size(), chunk_len, 16);
+        if (parse_error != std::errc{} || parsed_end != size_str.data() + size_str.size()) {
+            throw std::runtime_error("Malformed chunked HTTP response: invalid chunk size");
         }
         pos = line_end + 2;
-        if (chunk_len == 0) break;
-        if (pos + chunk_len > raw.size()) {
-            out.append(raw.substr(pos));
-            break;
+        if (chunk_len == 0) {
+            while (true) {
+                size_t trailer_end = raw.find("\r\n", pos);
+                if (trailer_end == std::string::npos) {
+                    throw std::runtime_error("Malformed chunked HTTP response: incomplete trailers");
+                }
+                if (trailer_end == pos) return out;
+                if (raw.find(':', pos) >= trailer_end) {
+                    throw std::runtime_error("Malformed chunked HTTP response: invalid trailer");
+                }
+                pos = trailer_end + 2;
+            }
+        }
+        if (chunk_len > raw.size() - pos || raw.size() - pos - chunk_len < 2) {
+            throw std::runtime_error("Malformed chunked HTTP response: incomplete chunk data");
         }
         out.append(raw, pos, chunk_len);
-        pos += chunk_len + 2; // skip trailing \r\n
+        pos += chunk_len;
+        if (raw.compare(pos, 2, "\r\n") != 0) {
+            throw std::runtime_error("Malformed chunked HTTP response: missing chunk terminator");
+        }
+        pos += 2;
     }
-    return out;
 }
 
 std::string ssl_last_error() {
@@ -161,9 +207,9 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
     SSL_CTX* ctx = nullptr;
     SSL* ssl = nullptr;
     auto cleanup = [&]() {
-        if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); }
-        if (ctx) { SSL_CTX_free(ctx); }
-        if (sock >= 0) { platform::close_socket(sock); }
+        if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); ssl = nullptr; }
+        if (ctx) { SSL_CTX_free(ctx); ctx = nullptr; }
+        if (sock >= 0) { platform::close_socket(sock); sock = -1; }
     };
 
     try {
@@ -250,17 +296,27 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
         // Read response
         std::string raw;
         char buf[8192];
+        const size_t raw_limit = req.max_response_bytes > std::numeric_limits<size_t>::max() - 65536
+            ? std::numeric_limits<size_t>::max()
+            : req.max_response_bytes + 65536;
         while (true) {
             int64_t n = ssl
                 ? SSL_read(ssl, buf, sizeof(buf))
                 : platform::socket_recv(sock, buf, sizeof(buf));
             if (n > 0) {
-                if (raw.size() + static_cast<size_t>(n) > req.max_response_bytes + 65536) {
+                if (raw.size() > raw_limit || static_cast<size_t>(n) > raw_limit - raw.size()) {
                     throw std::runtime_error("HTTP response exceeded max_response_bytes limit");
                 }
                 raw.append(buf, static_cast<size_t>(n));
-            } else {
+            } else if (ssl) {
+                int ssl_error = SSL_get_error(ssl, static_cast<int>(n));
+                if (ssl_error == SSL_ERROR_ZERO_RETURN || (ssl_error == SSL_ERROR_SYSCALL && n == 0)) break;
+                if (ssl_error == SSL_ERROR_SSL && has_complete_content_length_response(raw)) break;
+                throw std::runtime_error("HTTP response read failed or timed out: " + ssl_last_error());
+            } else if (n == 0) {
                 break;
+            } else {
+                throw std::runtime_error("HTTP response read failed or timed out: " + platform::last_socket_error());
             }
         }
         cleanup();
@@ -290,6 +346,7 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
 
         std::string hline;
         bool is_chunked = false;
+        std::optional<size_t> content_length;
         while (std::getline(hss, hline)) {
             if (!hline.empty() && hline.back() == '\r') hline.pop_back();
             auto colon = hline.find(':');
@@ -303,6 +360,22 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
             if (lk == "transfer-encoding" && to_lower(v).find("chunked") != std::string::npos) {
                 is_chunked = true;
             }
+            if (lk == "content-length") {
+                if (content_length) throw std::runtime_error("Malformed HTTP response (duplicate Content-Length)");
+                size_t first = v.find_first_not_of(" \t");
+                size_t last = v.find_last_not_of(" \t");
+                if (first == std::string::npos) throw std::runtime_error("Malformed HTTP Content-Length");
+                std::string value = v.substr(first, last - first + 1);
+                size_t parsed = 0;
+                auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+                if (ec != std::errc{} || end != value.data() + value.size()) {
+                    throw std::runtime_error("Malformed HTTP Content-Length");
+                }
+                if (parsed > req.max_response_bytes) {
+                    throw std::runtime_error("HTTP response body exceeded max_response_bytes limit");
+                }
+                content_length = parsed;
+            }
         }
 
         if (req.method == "HEAD") {
@@ -310,6 +383,11 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
         } else if (is_chunked) {
             resp.body = decode_chunked(body_raw);
         } else {
+            const bool status_has_no_body = (resp.status >= 100 && resp.status < 200) ||
+                                            resp.status == 204 || resp.status == 304;
+            if (!status_has_no_body && content_length && body_raw.size() != *content_length) {
+                throw std::runtime_error("Incomplete HTTP response body (Content-Length mismatch)");
+            }
             resp.body = std::move(body_raw);
         }
         if (resp.body.size() > req.max_response_bytes) {

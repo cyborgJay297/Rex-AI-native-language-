@@ -3,6 +3,7 @@
 #include "frontend/sema.hpp"
 #include "runtime/cpu_backend.hpp"
 #include "runtime/data_net_v4.hpp"
+#include "runtime/dataset.hpp"
 #include "runtime/ffi_onnx.hpp"
 #include "runtime/gpu.hpp"
 #include "runtime/interpreter.hpp"
@@ -556,11 +557,164 @@ void run_v4_tests(int& passed, int& failed) {
         check(std::isfinite(layer_norm_x->grad_get_flat(0)) && std::isfinite(layer_norm_x->grad_get_flat(1)),
               "autograd: layer_norm backward still uses its output");
 
+        auto view_x = rex::Tensor::from_flat({2, 2}, {1.0, 2.0, 3.0, 4.0}, rex::DType::F64, true);
+        auto view_weights = rex::Tensor::from_flat({2, 2}, {2.0, 3.0, 5.0, 7.0});
+        rex::tensor_backward(rex::tensor_sum(rex::tensor_mul(rex::tensor_transpose(view_x), view_weights)));
+        check(view_x->grad_get_flat(0) == 2.0 && view_x->grad_get_flat(1) == 5.0 &&
+                  view_x->grad_get_flat(2) == 3.0 && view_x->grad_get_flat(3) == 7.0,
+              "autograd: transpose backward maps gradients to the original layout");
+
+        auto slice_x = rex::Tensor::from_flat({2, 3}, {1.0, 2.0, 3.0, 4.0, 5.0, 6.0}, rex::DType::F64, true);
+        rex::tensor_backward(rex::tensor_sum(rex::tensor_slice(slice_x, 1, 1, 3)));
+        check(slice_x->grad_get_flat(0) == 0.0 && slice_x->grad_get_flat(1) == 1.0 &&
+                  slice_x->grad_get_flat(2) == 1.0 && slice_x->grad_get_flat(3) == 0.0 &&
+                  slice_x->grad_get_flat(4) == 1.0 && slice_x->grad_get_flat(5) == 1.0,
+              "autograd: slice backward scatters into the correct input elements");
+
+        auto sum_axis_x = rex::Tensor::from_flat({2, 2}, {1.0, 2.0, 3.0, 4.0}, rex::DType::F64, true);
+        rex::tensor_backward(rex::tensor_sum(rex::tensor_sum_axis(sum_axis_x, 0)));
+        check(sum_axis_x->grad_get_flat(0) == 1.0 && sum_axis_x->grad_get_flat(1) == 1.0 &&
+                  sum_axis_x->grad_get_flat(2) == 1.0 && sum_axis_x->grad_get_flat(3) == 1.0,
+              "autograd: sum_axis broadcasts gradients along the reduced axis");
+
+        auto cat_left = rex::Tensor::from_flat({2}, {1.0, 2.0}, rex::DType::F64, true);
+        auto cat_right = rex::Tensor::from_flat({1}, {3.0}, rex::DType::F64, true);
+        rex::tensor_backward(rex::tensor_sum(rex::tensor_cat({cat_left, cat_right})));
+        check(cat_left->grad_get_flat(0) == 1.0 && cat_left->grad_get_flat(1) == 1.0 &&
+                  cat_right->grad_get_flat(0) == 1.0,
+              "autograd: cat routes gradients to each input");
+
+        auto stack_left = rex::Tensor::from_flat({2}, {1.0, 2.0}, rex::DType::F64, true);
+        auto stack_right = rex::Tensor::from_flat({2}, {3.0, 4.0}, rex::DType::F64, true);
+        rex::tensor_backward(rex::tensor_sum(rex::tensor_stack({stack_left, stack_right}, 0)));
+        check(stack_left->grad_get_flat(0) == 1.0 && stack_left->grad_get_flat(1) == 1.0 &&
+                  stack_right->grad_get_flat(0) == 1.0 && stack_right->grad_get_flat(1) == 1.0,
+              "autograd: stack propagates through reshape and cat");
+
+        auto bn_x = rex::Tensor::from_flat({2, 1}, {1.0, 3.0}, rex::DType::F64, true);
+        auto bn_gamma = rex::Tensor::from_flat({1}, {2.0}, rex::DType::F64, true);
+        auto bn_beta = rex::Tensor::from_flat({1}, {0.0}, rex::DType::F64, true);
+        auto bn_weights = rex::Tensor::from_flat({2, 1}, {1.0, 0.0});
+        auto bn_out = rex::tensor_batch_norm(bn_x, bn_gamma, bn_beta, nullptr, nullptr, true);
+        rex::tensor_backward(rex::tensor_sum(rex::tensor_mul(bn_out, bn_weights)));
+        const double inv_std = 1.0 / std::sqrt(1.0 + 1e-5);
+        const double expected_bn_dx = inv_std * (1.0 - inv_std * inv_std);
+        check(std::fabs(bn_x->grad_get_flat(0) - expected_bn_dx) < 1e-8 &&
+                  std::fabs(bn_x->grad_get_flat(1) + expected_bn_dx) < 1e-8 &&
+                  std::fabs(bn_gamma->grad_get_flat(0) + inv_std) < 1e-8 &&
+                  bn_beta->grad_get_flat(0) == 1.0,
+              "autograd: batch_norm propagates gradients to inputs and affine parameters");
+
+        auto no_grad_x = rex::Tensor::from_flat({2}, {2.0, 3.0}, rex::DType::F64, true);
+        rex::rex_set_grad_enabled(false);
+        auto no_grad_out = rex::tensor_mul(no_grad_x, no_grad_x);
+        auto no_grad_softmax = rex::tensor_softmax(no_grad_x);
+        auto no_grad_cat = rex::tensor_cat({no_grad_x, no_grad_x});
+        rex::rex_set_grad_enabled(true);
+        check(!no_grad_out->requires_grad && !no_grad_out->grad_node &&
+                  !no_grad_softmax->requires_grad && !no_grad_softmax->grad_node &&
+                  !no_grad_cat->requires_grad && !no_grad_cat->grad_node,
+              "autograd: disabled gradient mode detaches binary, activation, and cat outputs");
+
+        auto bad_batch_norm = run_rex_v4(
+            "batch_norm(tensor_ones([1, 1]), 1, null, null, null)\n");
+        check(!bad_batch_norm.ok && bad_batch_norm.diags_text.find("gamma must be a tensor or null") != std::string::npos,
+              "runtime: batch_norm rejects non-tensor affine arguments without bad_variant_access");
+
+        auto mha_q = rex::Tensor::from_flat({2, 2}, {1.0, 0.0, 0.0, 1.0}, rex::DType::F64, true);
+        auto mha_k = rex::Tensor::from_flat({2, 2}, {1.0, 0.0, 0.0, 1.0}, rex::DType::F64, true);
+        auto mha_v = rex::Tensor::from_flat({2, 2}, {2.0, 1.0, 1.0, 3.0}, rex::DType::F64, true);
+        auto mha_out = rex::multi_head_attention(mha_q, mha_k, mha_v, 1);
+        rex::tensor_backward(rex::tensor_sum(mha_out));
+        check(mha_out->requires_grad && mha_q->has_grad() && mha_k->has_grad() && mha_v->has_grad() &&
+                  std::isfinite(mha_q->grad_get_flat(0)) && std::isfinite(mha_k->grad_get_flat(0)) &&
+                  mha_v->grad_get_flat(0) > 0.0,
+              "autograd: multi_head_attention preserves gradients through slice, softmax, and cat");
+
         auto function_call = run_rex_v4(
             "fn add_one(x: i64) -> i64 { return x + 1 }\n"
             "print(add_one(41))\n");
         check(function_call.ok && function_call.stdout_text == "42\n",
               "interpreter: function calls retain their lexical environment without ownership cycles");
+
+        auto vm_scopes = run_rex_v4(
+            "var outer = 10\n"
+            "if true { let outer = 20 }\n"
+            "for outer in [1, 2] { print(outer) }\n"
+            "print(outer)\n", true);
+        check(vm_scopes.ok && vm_scopes.stdout_text == "1\n2\n10\n",
+              "vm: nested block and top-level loop variables preserve outer bindings");
+
+        auto vm_nested_fn = run_rex_v4(
+            "var total = 0\n"
+            "for item in [1, 2] {\n"
+            "  fn value() -> i64 { return 7 }\n"
+            "  total = total + value()\n"
+            "}\n"
+            "print(total)\n", true);
+        check(vm_nested_fn.ok && vm_nested_fn.stdout_text == "14\n",
+              "vm: nested function definitions do not inherit enclosing loop jump targets");
+
+        auto vm_recursion = run_rex_v4(
+            "fn recurse(n: i64) -> i64 { return recurse(n + 1) }\n"
+            "print(recurse(0))\n", true);
+        check(!vm_recursion.ok && vm_recursion.diags_text.find("maximum call depth") != std::string::npos,
+              "vm: recursive calls stop at the bounded frame depth");
+
+        auto vm_div_overflow = run_rex_v4(
+            "print((-9223372036854775807 - 1) / -1)\n", true);
+        check(!vm_div_overflow.ok && vm_div_overflow.diags_text.find("overflow") != std::string::npos,
+              "vm: INT64_MIN divided by -1 returns a runtime diagnostic");
+
+        fs::path bad_compare_path = fs::temp_directory_path() / "rex_v4_vm_bad_compare.rex";
+        {
+            std::ofstream source(bad_compare_path);
+            source << "print(\"left\" < 1)\n";
+        }
+        bool bad_compare_reported = false;
+        try {
+            rex::DiagnosticEngine compare_diags;
+            rex::ModuleLoader compare_loader(compare_diags);
+            auto compare_graph = compare_loader.load_file(bad_compare_path.string());
+            rex::BytecodeCompiler compare_compiler;
+            auto compare_program = compare_compiler.compile_graph(compare_graph);
+            std::ostringstream compare_output;
+            rex::BytecodeVM compare_vm(compare_output);
+            compare_vm.execute(compare_program);
+        } catch (const std::runtime_error& ex) {
+            bad_compare_reported =
+                std::string(ex.what()).find("comparison operators require numeric operands") != std::string::npos;
+        }
+        fs::remove(bad_compare_path);
+        check(bad_compare_reported, "vm: nonnumeric comparisons raise a runtime diagnostic, not bad_variant_access");
+
+        auto empty_dataset = rex::DatasetValue::from_tensors(
+            rex::Tensor::zeros({0, 1}), rex::Tensor::zeros({0}));
+        bool empty_split_rejected = false;
+        try {
+            (void)empty_dataset->split(0.5);
+        } catch (const std::runtime_error&) {
+            empty_split_rejected = true;
+        }
+        check(empty_split_rejected, "runtime: dataset split rejects fewer than two rows without dereferencing null");
+
+        bool zero_stride_rejected = false;
+        try {
+            (void)rex::tensor_conv2d(rex::Tensor::ones({1, 1, 2, 2}),
+                                     rex::Tensor::ones({1, 1, 1, 1}), nullptr, 0, 0);
+        } catch (const std::runtime_error&) {
+            zero_stride_rejected = true;
+        }
+        check(zero_stride_rejected, "runtime: conv2d rejects zero stride before dividing");
+
+        bool empty_loss_rejected = false;
+        try {
+            auto empty = rex::Tensor::zeros({0});
+            (void)rex::tensor_mse_loss(empty, empty);
+        } catch (const std::runtime_error&) {
+            empty_loss_rejected = true;
+        }
+        check(empty_loss_rejected, "runtime: MSE loss rejects empty input instead of returning NaN");
     }
 
     // 8. Deep Learning v4: MHA, TransformerBlock, LSTM, GRU, EarlyStopping, Distributed AllReduce
@@ -615,6 +769,8 @@ void run_v4_tests(int& passed, int& failed) {
         fs::path rexd = tmp / "data.rexd";
         fs::path ppm = tmp / "img.ppm";
         fs::path wav = tmp / "snd.wav";
+        fs::path malformed_wav = tmp / "malformed.wav";
+        fs::path invalid_jsonl = tmp / "invalid.jsonl";
 
         {
             std::ofstream f(jsonl);
@@ -644,6 +800,29 @@ void run_v4_tests(int& passed, int& failed) {
             int16_t samples[4] = {0, 16384, -16384, 32767};
             f.write(reinterpret_cast<const char*>(samples), 8);
         }
+        {
+            std::ofstream f(malformed_wav, std::ios::binary);
+            f.write("RIFF", 4);
+            uint32_t riff_sz = 36;
+            f.write(reinterpret_cast<const char*>(&riff_sz), 4);
+            f.write("WAVEfmt ", 8);
+            uint32_t fmt_sz = 16, sample_rate = 16000, byte_rate = 32000;
+            uint16_t audio_fmt = 1, channels = 1, block_align = 2, bits_per_sample = 16;
+            f.write(reinterpret_cast<const char*>(&fmt_sz), 4);
+            f.write(reinterpret_cast<const char*>(&audio_fmt), 2);
+            f.write(reinterpret_cast<const char*>(&channels), 2);
+            f.write(reinterpret_cast<const char*>(&sample_rate), 4);
+            f.write(reinterpret_cast<const char*>(&byte_rate), 4);
+            f.write(reinterpret_cast<const char*>(&block_align), 2);
+            f.write(reinterpret_cast<const char*>(&bits_per_sample), 2);
+            f.write("JUNK", 4);
+            uint32_t chunk_sz = 0xFFFFFFF8U;
+            f.write(reinterpret_cast<const char*>(&chunk_sz), 4);
+        }
+        {
+            std::ofstream f(invalid_jsonl);
+            f << "{\"x\":\"not-a-number\"}\n";
+        }
 
         auto r = run_rex_v4(
             "let ds = dataset_load_jsonl(" + rex_path_literal(jsonl.string()) + ", [\"x\"], \"y\")\n"
@@ -655,6 +834,20 @@ void run_v4_tests(int& passed, int& failed) {
         );
         check(r.ok && r.stdout_text == "2 [3, 2, 2] [1, 4]\n",
               "v4.0.0: JSONL, REXD binary dataset, PPM image, WAV audio loaders");
+        bool bad_wav_rejected = false;
+        try {
+            (void)rex::load_wav_audio(malformed_wav.string());
+        } catch (const std::runtime_error&) {
+            bad_wav_rejected = true;
+        }
+        check(bad_wav_rejected, "runtime: oversized WAV chunk is rejected instead of wrapping");
+        bool bad_jsonl_rejected = false;
+        try {
+            (void)rex::dataset_load_jsonl(invalid_jsonl.string(), {"x"}, "");
+        } catch (const std::runtime_error& ex) {
+            bad_jsonl_rejected = std::string(ex.what()).find("must contain a number") != std::string::npos;
+        }
+        check(bad_jsonl_rejected, "runtime: JSONL nonnumeric feature values produce a clear error");
         fs::remove_all(tmp);
     }
 

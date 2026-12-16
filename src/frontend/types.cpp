@@ -87,6 +87,13 @@ TypePtr Type::make_array(TypePtr elem) {
     return t;
 }
 
+TypePtr Type::make_map(TypePtr value) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Map;
+    t->elem_type = std::move(value);
+    return t;
+}
+
 TypePtr Type::make_tensor(std::string dtype, std::vector<std::string> shape) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Tensor;
@@ -138,6 +145,8 @@ std::string Type::to_string() const {
             if (!elem_type || elem_type->kind == TypeKind::Unknown) return "array";
             return "array<" + elem_type->to_string() + ">";
         }
+        case TypeKind::Map:
+            return "map<str, " + (elem_type ? elem_type->to_string() : std::string("any")) + ">";
         case TypeKind::Tensor: {
             std::ostringstream oss;
             oss << "tensor<" << (tensor_dtype.empty() ? "f32" : tensor_dtype) << ">[";
@@ -184,6 +193,31 @@ TypePtr parse_type_string(const std::string& raw, DiagnosticEngine& diags, const
     if (s.rfind("array<", 0) == 0 && s.back() == '>') {
         std::string inner = s.substr(6, s.size() - 7);
         return Type::make_array(parse_type_string(inner, diags, span, user_types));
+    }
+
+    if (s.rfind("map<", 0) == 0 && s.back() == '>') {
+        std::string inner = s.substr(4, s.size() - 5);
+        size_t nesting = 0;
+        size_t comma = std::string::npos;
+        for (size_t i = 0; i < inner.size(); ++i) {
+            if (inner[i] == '<' || inner[i] == '[') ++nesting;
+            else if ((inner[i] == '>' || inner[i] == ']') && nesting > 0) --nesting;
+            else if (inner[i] == ',' && nesting == 0) {
+                comma = i;
+                break;
+            }
+        }
+        if (comma == std::string::npos) {
+            diags.error("E2005", "Map type must be written as map<str, V>", span);
+            return Type::make(TypeKind::Unknown);
+        }
+        TypePtr key_type = parse_type_string(inner.substr(0, comma), diags, span, user_types);
+        TypePtr value_type = parse_type_string(inner.substr(comma + 1), diags, span, user_types);
+        if (key_type->kind != TypeKind::Str) {
+            diags.error("E2005", "Map keys must have type 'str'", span);
+            return Type::make(TypeKind::Unknown);
+        }
+        return Type::make_map(std::move(value_type));
     }
 
     if (s == "tensor" || s.rfind("tensor<", 0) == 0 || s.rfind("tensor[", 0) == 0) {
@@ -252,6 +286,12 @@ bool is_assignable(const TypePtr& target, const TypePtr& source) {
     }
 
     if (target->kind == TypeKind::Array) {
+        if (!source->elem_type || source->elem_type->kind == TypeKind::Unknown) return true;
+        if (!target->elem_type || target->elem_type->kind == TypeKind::Any) return true;
+        return is_assignable(target->elem_type, source->elem_type);
+    }
+
+    if (target->kind == TypeKind::Map) {
         if (!source->elem_type || source->elem_type->kind == TypeKind::Unknown) return true;
         if (!target->elem_type || target->elem_type->kind == TypeKind::Any) return true;
         return is_assignable(target->elem_type, source->elem_type);

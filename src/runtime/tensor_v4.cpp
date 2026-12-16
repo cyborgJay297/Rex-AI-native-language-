@@ -9,14 +9,20 @@ namespace rex {
 
 TensorPtr tensor_cat(const std::vector<TensorPtr>& tensors, int64_t axis) {
     if (tensors.empty()) throw std::runtime_error("tensor_cat: empty tensor list");
+    for (const auto& t : tensors) {
+        if (!t) throw std::runtime_error("tensor_cat: null tensor");
+    }
     auto first = tensors[0]->contiguous();
     int64_t nd = static_cast<int64_t>(first->ndim());
     if (axis < 0) axis += nd;
     if (axis < 0 || axis >= nd) throw std::runtime_error("tensor_cat: axis out of range");
 
     int64_t total_axis = 0;
+    bool req_grad = false;
     for (const auto& t : tensors) {
         if (static_cast<int64_t>(t->ndim()) != nd) throw std::runtime_error("tensor_cat: rank mismatch");
+        if (t->dtype != first->dtype) throw std::runtime_error("tensor_cat: dtype mismatch");
+        req_grad = req_grad || t->requires_grad;
         for (int64_t d = 0; d < nd; ++d) {
             if (d != axis && t->shape[static_cast<size_t>(d)] != first->shape[static_cast<size_t>(d)]) {
                 throw std::runtime_error("tensor_cat: shape mismatch on non-concat axis");
@@ -27,7 +33,7 @@ TensorPtr tensor_cat(const std::vector<TensorPtr>& tensors, int64_t axis) {
 
     std::vector<int64_t> out_shape = first->shape;
     out_shape[static_cast<size_t>(axis)] = total_axis;
-    auto out = Tensor::zeros(out_shape, first->dtype, false);
+    auto out = Tensor::zeros(out_shape, first->dtype, req_grad);
 
     int64_t outer = 1;
     for (int64_t d = 0; d < axis; ++d) outer *= out_shape[static_cast<size_t>(d)];
@@ -48,6 +54,28 @@ TensorPtr tensor_cat(const std::vector<TensorPtr>& tensors, int64_t axis) {
             }
         }
         axis_offset += cur_axis;
+    }
+    if (out->requires_grad) {
+        auto node = std::make_shared<GradNode>();
+        node->inputs = tensors;
+        node->backward_fn = [tensors, axis, outer, inner, total_axis](const TensorPtr& grad) {
+            int64_t axis_offset = 0;
+            for (const auto& tensor : tensors) {
+                const int64_t cur_axis = tensor->shape[static_cast<size_t>(axis)];
+                if (tensor->requires_grad) tensor->ensure_grad();
+                for (int64_t o = 0; o < outer; ++o) {
+                    for (int64_t a = 0; a < cur_axis; ++a) {
+                        for (int64_t i = 0; i < inner; ++i) {
+                            const size_t src_idx = static_cast<size_t>((o * total_axis + (axis_offset + a)) * inner + i);
+                            const size_t dst_idx = static_cast<size_t>((o * cur_axis + a) * inner + i);
+                            if (tensor->requires_grad) tensor->grad_add_flat(dst_idx, grad->get_flat(src_idx));
+                        }
+                    }
+                }
+                axis_offset += cur_axis;
+            }
+        };
+        out->grad_node = std::move(node);
     }
     return out;
 }

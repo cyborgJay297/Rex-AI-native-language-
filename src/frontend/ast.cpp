@@ -23,16 +23,22 @@ void dump_expr(const Expr* expr, std::ostringstream& out, int indent) {
     indent_pad(out, indent);
     if (auto* e = dynamic_cast<const IntLitExpr*>(expr)) {
         out << "IntLit(" << e->value << ")\n";
+        return;
     } else if (auto* e = dynamic_cast<const FloatLitExpr*>(expr)) {
         out << "FloatLit(" << e->value << ")\n";
+        return;
     } else if (auto* e = dynamic_cast<const StringLitExpr*>(expr)) {
         out << "StringLit(\"" << e->value << "\")\n";
+        return;
     } else if (auto* e = dynamic_cast<const BoolLitExpr*>(expr)) {
         out << "BoolLit(" << (e->value ? "true" : "false") << ")\n";
+        return;
     } else if (dynamic_cast<const NullLitExpr*>(expr)) {
         out << "NullLit\n";
+        return;
     } else if (auto* e = dynamic_cast<const IdentExpr*>(expr)) {
         out << "Ident(" << e->name << ")\n";
+        return;
     } else if (auto* e = dynamic_cast<const MapLitExpr*>(expr)) {
         out << "MapLit(" << e->entries.size() << " entries)\n";
         for (const auto& kv : e->entries) {

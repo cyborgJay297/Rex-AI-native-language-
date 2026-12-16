@@ -6,11 +6,13 @@
 #include "frontend/sema.hpp"
 #include "frontend/types.hpp"
 #include "runtime/interpreter.hpp"
+#include "runtime/json.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -178,6 +180,51 @@ void test_v01_execution_preserved() {
         "print(res)\n"
     );
     check(r2.ok && r2.stdout_text == "49\n", "v0.1 regression: pipeline operator");
+
+    auto abs_overflow = compile_and_run_source("print(abs(-9223372036854775807 - 1))\n");
+    check(!abs_overflow.ok && abs_overflow.diags_text.find("Integer overflow in abs()") != std::string::npos,
+          "runtime: abs(INT64_MIN) reports overflow instead of invoking signed UB");
+
+    auto add_overflow = compile_and_run_source("print(9223372036854775807 + 1)\n");
+    check(!add_overflow.ok && add_overflow.diags_text.find("overflow") != std::string::npos,
+          "runtime: signed integer addition overflow is reported");
+
+    auto div_overflow = compile_and_run_source("print((-9223372036854775807 - 1) / -1)\n");
+    check(!div_overflow.ok && div_overflow.diags_text.find("overflow") != std::string::npos,
+          "runtime: INT64_MIN divided by -1 is reported instead of trapping");
+
+    auto huge_integer = compile_and_run_source("print(999999999999999999999999)\n");
+    auto huge_float = compile_and_run_source("print(1e999)\n");
+    check(!huge_integer.ok && !huge_float.ok,
+          "parser: out-of-range integer and floating-point literals return diagnostics");
+
+    std::string nested_expression = "print(" + std::string(300, '(') + "1" + std::string(300, ')') + ")\n";
+    auto excessive_expression = compile_and_run_source(nested_expression);
+    check(!excessive_expression.ok &&
+              excessive_expression.diags_text.find("nesting depth") != std::string::npos,
+          "parser: deeply nested expressions stop at the parser depth limit");
+
+    bool excessive_json_rejected = false;
+    try {
+        (void)rex::JsonValue::parse(std::string(300, '[') + "0" + std::string(300, ']'));
+    } catch (const std::runtime_error& ex) {
+        excessive_json_rejected = std::string(ex.what()).find("nesting depth") != std::string::npos;
+    }
+    check(excessive_json_rejected, "json: deeply nested input returns a bounded parse error");
+
+    auto cyclic_json = compile_and_run_source(
+        "var value: map<str, any> = {\"self\": null}\n"
+        "value[\"self\"] = value\n"
+        "print(json_stringify(value))\n");
+    check(!cyclic_json.ok && cyclic_json.diags_text.find("cyclic") != std::string::npos,
+          "runtime: json_stringify rejects cyclic maps without overflowing the stack");
+
+    auto cyclic_display = compile_and_run_source(
+        "var value: map<str, any> = {\"self\": null}\n"
+        "value[\"self\"] = value\n"
+        "print(value)\n");
+    check(cyclic_display.ok && cyclic_display.stdout_text.find("<cycle>") != std::string::npos,
+          "runtime: cyclic map formatting terminates with a cycle marker");
 }
 
 // --- v0.2 Semantic Analysis & Type System Tests ---
@@ -212,6 +259,20 @@ void test_sema_type_checking() {
     auto arr_ok = compile_and_run_source("let xs: array<i64> = [10, 20, 30]\nprint(xs[1])\n");
     check(arr_ok.ok && arr_ok.stdout_text == "20\n",
           "sema: typed array<i64> and indexing");
+
+    auto suffix_arr_ok = compile_and_run_source("let xs: i64[] = [10, 20]\nprint(xs[1])\n");
+    check(suffix_arr_ok.ok && suffix_arr_ok.stdout_text == "20\n",
+          "sema: suffix array type annotation and indexing");
+
+    auto map_ok = compile_and_run_source(
+        "let values: map<str, i64> = {\"answer\": 42}\nprint(values[\"answer\"])\n");
+    check(map_ok.ok && map_ok.stdout_text == "42\n",
+          "sema: typed map annotation and string-key indexing");
+
+    auto bad_map_idx = compile_and_run_source(
+        "let values: map<str, i64> = {\"answer\": 42}\nprint(values[0])\n");
+    check(!bad_map_idx.ok && bad_map_idx.diags_text.find("E2015") != std::string::npos,
+          "sema: non-string map key rejected (E2015)");
 
     auto bad_idx = compile_and_run_source("let xs = [1, 2]\nprint(xs[\"zero\"])\n");
     check(!bad_idx.ok && bad_idx.diags_text.find("E2015") != std::string::npos,

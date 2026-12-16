@@ -39,6 +39,7 @@ private:
 
 class Interpreter {
 public:
+    static constexpr uint32_t kMaxCallDepth = 256;
     explicit Interpreter(std::ostream& out = std::cout);
 
     void execute(const Program& program);
@@ -63,20 +64,20 @@ private:
     // abort the interpreter could not report. We now track logical depth and
     // raise a catchable RuntimeError instead.
     //
-    // The default is *measured*, not guessed: on Windows 11 x64 this interpreter
-    // exhausts the real C++ stack between 600 (ok) and 700 (STATUS_STACK_OVERFLOW)
-    // nested frames. 400 leaves ~40% headroom for recursive builtins while still
-    // being far more depth than any shipped example uses. Raise it with
-    // `rex run app.rex --max-depth=N`; values near the measured ceiling will
-    // still fault, because the OS stack is finite.
+    // Keep an absolute cap because each interpreted call consumes native stack.
     static constexpr uint32_t kDefaultMaxCallDepth = 64;
     uint32_t max_call_depth_ = kDefaultMaxCallDepth;
     uint32_t call_depth_ = 0;
 
 public:
-    // 0 disables the guard (not recommended). Explicit so callers can trade
-    // safety for depth; the CLI exposes this as --max-depth.
-    void set_max_call_depth(uint32_t depth) { max_call_depth_ = depth; }
+    // Callers can raise the default only within the stack-safe bound.
+    void set_max_call_depth(uint32_t depth) {
+        if (depth == 0 || depth > kMaxCallDepth) {
+            throw std::invalid_argument("max call depth must be between 1 and " +
+                                        std::to_string(kMaxCallDepth));
+        }
+        max_call_depth_ = depth;
+    }
     uint32_t max_call_depth() const { return max_call_depth_; }
 
 private:

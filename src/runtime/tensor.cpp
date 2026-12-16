@@ -432,10 +432,22 @@ TensorPtr Tensor::contiguous() const {
     for (size_t i = 0; i < numel_cached; ++i) {
         out->storage->set(i, get_flat(i));
     }
-    if (requires_grad && grad_storage) {
+    if (out->grad_storage && grad_storage) {
         for (size_t i = 0; i < numel_cached; ++i) {
             out->grad_storage->set(i, grad_get_flat(i));
         }
+    }
+    if (out->requires_grad) {
+        auto parent = std::const_pointer_cast<Tensor>(shared_from_this());
+        auto node = std::make_shared<GradNode>();
+        node->inputs = {parent};
+        node->backward_fn = [parent](const TensorPtr& grad) {
+            parent->ensure_grad();
+            for (size_t i = 0; i < grad->numel(); ++i) {
+                parent->grad_add_flat(i, grad->get_flat(i));
+            }
+        };
+        out->grad_node = std::move(node);
     }
     return out;
 }
@@ -652,7 +664,7 @@ TensorPtr binary_op(const TensorPtr& a_in, const TensorPtr& b_in, Fwd fwd, GradA
         out->storage->set(i, fwd(a->storage->get(ia), b->storage->get(ib)));
     }
 
-    if (req_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {a, b};
         node->backward_fn = [a, b, out_shape, out_strides = out->strides, grad_a_fn, grad_b_fn](const TensorPtr& g) {
@@ -759,7 +771,7 @@ TensorPtr tensor_neg(const TensorPtr& a_in) {
     auto a = a_in->contiguous();
     auto out = make_cpu_tensor(a->shape, a->dtype, a->requires_grad);
     for (size_t i = 0; i < a->numel(); ++i) out->storage->set(i, -a->storage->get(i));
-    if (a->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {a};
         node->backward_fn = [a](const TensorPtr& g) {
@@ -824,7 +836,7 @@ TensorPtr tensor_matmul(const TensorPtr& a_in, const TensorPtr& b_in) {
         }
     }
 
-    if (req_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {a, b};
         node->backward_fn = [a, b, M, K, N](const TensorPtr& g) {
@@ -871,7 +883,7 @@ TensorPtr tensor_sum(const TensorPtr& a_in) {
     double s = 0.0;
     for (size_t i = 0; i < a->numel(); ++i) s += a->storage->get(i);
     auto out = Tensor::from_flat({}, {s}, a->dtype, a->requires_grad);
-    if (a->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {a};
         node->backward_fn = [a](const TensorPtr& g) {
@@ -891,7 +903,7 @@ TensorPtr tensor_mean(const TensorPtr& a_in) {
     for (size_t i = 0; i < a->numel(); ++i) s += a->storage->get(i);
     DType dt = dtype_is_float(a->dtype) ? a->dtype : DType::F64;
     auto out = Tensor::from_flat({}, {s / static_cast<double>(a->numel())}, dt, a->requires_grad);
-    if (a->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {a};
         node->backward_fn = [a](const TensorPtr& g) {
@@ -918,7 +930,23 @@ TensorPtr tensor_sum_axis(const TensorPtr& a_in, int64_t axis) {
             else vals[static_cast<size_t>(r)] += v;
         }
     }
-    return Tensor::from_flat({static_cast<int64_t>(vals.size())}, vals, a->dtype, false);
+    bool req_grad = a_in->requires_grad && rex_grad_enabled() && dtype_is_float(a->dtype);
+    auto out = Tensor::from_flat({static_cast<int64_t>(vals.size())}, vals, a->dtype, req_grad);
+    if (out->requires_grad) {
+        auto node = std::make_shared<GradNode>();
+        node->inputs = {a_in};
+        node->backward_fn = [a_in, axis, R, C](const TensorPtr& g) {
+            a_in->ensure_grad();
+            for (int64_t r = 0; r < R; ++r) {
+                for (int64_t c = 0; c < C; ++c) {
+                    size_t grad_idx = static_cast<size_t>(axis == 0 ? c : r);
+                    a_in->grad_add_flat(static_cast<size_t>(r * C + c), g->get_flat(grad_idx));
+                }
+            }
+        };
+        out->grad_node = std::move(node);
+    }
+    return out;
 }
 
 TensorPtr tensor_max(const TensorPtr& a_in) {
@@ -999,8 +1027,8 @@ TensorPtr tensor_reshape(const TensorPtr& a_in, const std::vector<int64_t>& new_
     out->dtype = a->dtype;
     out->storage = a->storage; // zero-copy view!
     out->device = a->device;
-    out->requires_grad = a->requires_grad;
-    if (a->requires_grad) {
+    out->requires_grad = a->requires_grad && rex_grad_enabled() && dtype_is_float(a->dtype);
+    if (out->requires_grad) {
         out->grad_storage = std::make_shared<TensorBuffer>(a->dtype, a->numel());
         auto node = std::make_shared<GradNode>();
         node->inputs = {a};
@@ -1024,18 +1052,17 @@ TensorPtr tensor_transpose(const TensorPtr& a_in) {
     out->dtype = a_in->dtype;
     out->storage = a_in->storage;
     out->device = a_in->device;
-    out->requires_grad = a_in->requires_grad;
-    if (a_in->requires_grad) {
-        auto a = a_in->contiguous();
-        out->grad_storage = std::make_shared<TensorBuffer>(a->dtype, out->numel());
-        int64_t R = a->shape[0], C = a->shape[1];
+    out->requires_grad = a_in->requires_grad && rex_grad_enabled() && dtype_is_float(a_in->dtype);
+    if (out->requires_grad) {
+        out->grad_storage = std::make_shared<TensorBuffer>(a_in->dtype, out->numel());
+        int64_t R = a_in->shape[0], C = a_in->shape[1];
         auto node = std::make_shared<GradNode>();
-        node->inputs = {a};
-        node->backward_fn = [a, R, C](const TensorPtr& g) {
-            a->ensure_grad();
+        node->inputs = {a_in};
+        node->backward_fn = [a_in, R, C](const TensorPtr& g) {
+            a_in->ensure_grad();
             for (int64_t r = 0; r < R; ++r) {
                 for (int64_t c = 0; c < C; ++c) {
-                    a->grad_add_flat(static_cast<size_t>(r * C + c), g->get_flat(static_cast<size_t>(c * R + r)));
+                    a_in->grad_add_flat(static_cast<size_t>(r * C + c), g->get_flat(static_cast<size_t>(c * R + r)));
                 }
             }
         };
@@ -1062,7 +1089,33 @@ TensorPtr tensor_slice(const TensorPtr& a_in, int64_t dim, int64_t start, int64_
     out->dtype = a_in->dtype;
     out->storage = a_in->storage;
     out->device = a_in->device;
-    out->requires_grad = false;
+    out->requires_grad = a_in->requires_grad && rex_grad_enabled() && dtype_is_float(a_in->dtype);
+    if (out->requires_grad) {
+        out->grad_storage = std::make_shared<TensorBuffer>(a_in->dtype, out->numel());
+        auto node = std::make_shared<GradNode>();
+        node->inputs = {a_in};
+        node->backward_fn = [a_in, out_shape = out->shape, dim, start](const TensorPtr& g) {
+            a_in->ensure_grad();
+            std::vector<int64_t> coords(out_shape.size(), 0);
+            for (size_t flat = 0; flat < g->numel(); ++flat) {
+                size_t remainder = flat;
+                for (size_t d = out_shape.size(); d-- > 0;) {
+                    const size_t extent = static_cast<size_t>(out_shape[d]);
+                    coords[d] = extent == 0 ? 0 : static_cast<int64_t>(remainder % extent);
+                    if (extent != 0) remainder /= extent;
+                }
+                coords[static_cast<size_t>(dim)] += start;
+                size_t input_flat = 0;
+                size_t stride = 1;
+                for (size_t d = coords.size(); d-- > 0;) {
+                    input_flat += static_cast<size_t>(coords[d]) * stride;
+                    stride *= static_cast<size_t>(a_in->shape[d]);
+                }
+                a_in->grad_add_flat(input_flat, g->get_flat(flat));
+            }
+        };
+        out->grad_node = std::move(node);
+    }
     return out;
 }
 
@@ -1078,7 +1131,7 @@ TensorPtr unary_op(const TensorPtr& a_in, Fwd fwd, Bwd bwd) {
     for (size_t i = 0; i < n; ++i) {
         out->storage->set(i, fwd(a->storage->get(i)));
     }
-    if (a->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {a};
         std::weak_ptr<Tensor> weak_out = out;
@@ -1197,7 +1250,7 @@ TensorPtr tensor_softmax(const TensorPtr& a_in) {
         }
     }
 
-    if (a->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {a};
         std::weak_ptr<Tensor> weak_out = out;
@@ -1229,6 +1282,8 @@ TensorPtr tensor_conv2d(const TensorPtr& input_in, const TensorPtr& weight_in, c
                         int64_t stride, int64_t padding) {
     auto x = input_in->contiguous();
     auto w = weight_in->contiguous();
+    if (stride <= 0) throw std::runtime_error("conv2d stride must be > 0");
+    if (padding < 0) throw std::runtime_error("conv2d padding must be >= 0");
     if (x->ndim() != 4 || w->ndim() != 4) {
         throw std::runtime_error("conv2d requires 4D input [N, C_in, H, W] and weight [C_out, C_in, KH, KW]");
     }
@@ -1240,7 +1295,8 @@ TensorPtr tensor_conv2d(const TensorPtr& input_in, const TensorPtr& weight_in, c
     if (H_out <= 0 || W_out <= 0) throw std::runtime_error("conv2d output dimensions <= 0");
 
     DType dt = promote_dtype(x->dtype, w->dtype);
-    bool req_grad = (x->requires_grad || w->requires_grad || (bias_in && bias_in->requires_grad)) && dtype_is_float(dt);
+    bool req_grad = (x->requires_grad || w->requires_grad || (bias_in && bias_in->requires_grad)) &&
+                    dtype_is_float(dt) && rex_grad_enabled();
     auto out = make_cpu_tensor({N, C_out, H_out, W_out}, dt, req_grad);
 
     for (int64_t n = 0; n < N; ++n) {
@@ -1268,7 +1324,7 @@ TensorPtr tensor_conv2d(const TensorPtr& input_in, const TensorPtr& weight_in, c
         }
     }
 
-    if (req_grad) {
+    if (out->requires_grad) {
         auto b_contig = bias_in ? bias_in->contiguous() : nullptr;
         auto node = std::make_shared<GradNode>();
         node->inputs = {x, w};
@@ -1374,7 +1430,24 @@ TensorPtr tensor_batch_norm(const TensorPtr& input_in, const TensorPtr& gamma, c
     auto x = input_in->contiguous();
     if (x->ndim() != 2) throw std::runtime_error("batch_norm currently supports 2D [N, F] tensors");
     int64_t N = x->shape[0], F = x->shape[1];
-    auto out = make_cpu_tensor({N, F}, dtype_is_float(x->dtype) ? x->dtype : DType::F64, x->requires_grad);
+    auto validate_feature_vector = [F](const TensorPtr& tensor, const char* name) {
+        if (tensor && (tensor->ndim() != 1 || tensor->shape[0] != F)) {
+            throw std::runtime_error(std::string("batch_norm ") + name + " must have shape [F]");
+        }
+    };
+    validate_feature_vector(gamma, "gamma");
+    validate_feature_vector(beta, "beta");
+    validate_feature_vector(running_mean, "running_mean");
+    validate_feature_vector(running_var, "running_var");
+    if (eps <= 0.0 || !std::isfinite(eps)) throw std::runtime_error("batch_norm eps must be finite and positive");
+    if (momentum < 0.0 || momentum > 1.0 || !std::isfinite(momentum)) {
+        throw std::runtime_error("batch_norm momentum must be finite and in [0, 1]");
+    }
+    auto out = make_cpu_tensor({N, F}, dtype_is_float(x->dtype) ? x->dtype : DType::F64,
+                               input_in->requires_grad || (gamma && gamma->requires_grad) || (beta && beta->requires_grad));
+    std::vector<double> means(static_cast<size_t>(F), 0.0);
+    std::vector<double> inv_stds(static_cast<size_t>(F), 1.0);
+    std::vector<double> gammas(static_cast<size_t>(F), 1.0);
 
     for (int64_t f = 0; f < F; ++f) {
         double mean = 0.0, var = 1.0;
@@ -1402,10 +1475,53 @@ TensorPtr tensor_batch_norm(const TensorPtr& input_in, const TensorPtr& gamma, c
         double inv_std = 1.0 / std::sqrt(var + eps);
         double g = gamma ? gamma->get_flat(static_cast<size_t>(f)) : 1.0;
         double b = beta ? beta->get_flat(static_cast<size_t>(f)) : 0.0;
+        means[static_cast<size_t>(f)] = mean;
+        inv_stds[static_cast<size_t>(f)] = inv_std;
+        gammas[static_cast<size_t>(f)] = g;
         for (int64_t n = 0; n < N; ++n) {
             double norm = (x->at({n, f}) - mean) * inv_std;
             out->set({n, f}, g * norm + b);
         }
+    }
+    if (out->requires_grad) {
+        auto node = std::make_shared<GradNode>();
+        if (input_in->requires_grad) node->inputs.push_back(input_in);
+        if (gamma && gamma->requires_grad) node->inputs.push_back(gamma);
+        if (beta && beta->requires_grad) node->inputs.push_back(beta);
+        node->backward_fn = [input_in, gamma, beta, x, means, inv_stds, gammas, N, F, training](const TensorPtr& grad) {
+            if (input_in->requires_grad) input_in->ensure_grad();
+            if (gamma && gamma->requires_grad) gamma->ensure_grad();
+            if (beta && beta->requires_grad) beta->ensure_grad();
+            for (int64_t f = 0; f < F; ++f) {
+                const double mean = means[static_cast<size_t>(f)];
+                const double inv_std = inv_stds[static_cast<size_t>(f)];
+                double sum_grad = 0.0;
+                double sum_grad_xhat = 0.0;
+                for (int64_t n = 0; n < N; ++n) {
+                    const size_t idx = static_cast<size_t>(n * F + f);
+                    const double g = grad->get_flat(idx);
+                    const double xhat = (x->get_flat(idx) - mean) * inv_std;
+                    sum_grad += g;
+                    sum_grad_xhat += g * xhat;
+                }
+                for (int64_t n = 0; n < N; ++n) {
+                    const size_t idx = static_cast<size_t>(n * F + f);
+                    const double g = grad->get_flat(idx);
+                    const double xhat = (x->get_flat(idx) - mean) * inv_std;
+                    if (input_in->requires_grad) {
+                        double dx = g * gammas[static_cast<size_t>(f)] * inv_std;
+                        if (training && N > 0) {
+                            dx = gammas[static_cast<size_t>(f)] * inv_std / static_cast<double>(N) *
+                                 (static_cast<double>(N) * g - sum_grad - xhat * sum_grad_xhat);
+                        }
+                        input_in->grad_add_flat(idx, dx);
+                    }
+                }
+                if (gamma && gamma->requires_grad) gamma->grad_add_flat(static_cast<size_t>(f), sum_grad_xhat);
+                if (beta && beta->requires_grad) beta->grad_add_flat(static_cast<size_t>(f), sum_grad);
+            }
+        };
+        out->grad_node = std::move(node);
     }
     return out;
 }
@@ -1426,7 +1542,7 @@ TensorPtr tensor_dropout(const TensorPtr& input_in, double p, bool training) {
             out->storage->set(i, 0.0);
         }
     }
-    if (x->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {x};
         node->backward_fn = [x, mask, scale](const TensorPtr& g) {
@@ -1456,7 +1572,7 @@ TensorPtr tensor_embedding(const TensorPtr& weight_in, const TensorPtr& indices_
                               w->storage->get(static_cast<size_t>(row * D + d)));
         }
     }
-    if (w->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {w};
         node->backward_fn = [w, idx, D](const TensorPtr& g) {
@@ -1495,13 +1611,14 @@ TensorPtr tensor_mse_loss(const TensorPtr& pred_in, const TensorPtr& target_in) 
     if (pred->shape != target->shape) throw std::runtime_error("mse_loss: shape mismatch");
     double sum_sq = 0.0;
     size_t n = pred->numel();
+    if (n == 0) throw std::runtime_error("mse_loss requires non-empty tensors");
     for (size_t i = 0; i < n; ++i) {
         double diff = pred->storage->get(i) - target->storage->get(i);
         sum_sq += diff * diff;
     }
     DType dt = dtype_is_float(pred->dtype) ? pred->dtype : DType::F64;
     auto out = Tensor::from_flat({}, {sum_sq / static_cast<double>(n)}, dt, pred->requires_grad);
-    if (pred->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {pred};
         node->backward_fn = [pred, target, n](const TensorPtr& g) {
@@ -1523,6 +1640,7 @@ TensorPtr tensor_cross_entropy_loss(const TensorPtr& logits_in, const TensorPtr&
         throw std::runtime_error("cross_entropy_loss expects logits [N, C] and target_indices [N]");
     }
     int64_t N = logits->shape[0], C = logits->shape[1];
+    if (N == 0) throw std::runtime_error("cross_entropy_loss requires a non-empty batch");
     std::vector<double> probs(static_cast<size_t>(N * C), 0.0);
     double total_loss = 0.0;
 
@@ -1544,7 +1662,7 @@ TensorPtr tensor_cross_entropy_loss(const TensorPtr& logits_in, const TensorPtr&
 
     DType dt = dtype_is_float(logits->dtype) ? logits->dtype : DType::F64;
     auto out = Tensor::from_flat({}, {total_loss / static_cast<double>(N)}, dt, logits->requires_grad);
-    if (logits->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {logits};
         node->backward_fn = [logits, target_indices, probs = std::move(probs), N, C](const TensorPtr& g) {
@@ -1569,6 +1687,7 @@ TensorPtr tensor_bce_loss(const TensorPtr& pred_in, const TensorPtr& target_in) 
     auto target = target_in->contiguous();
     if (pred->shape != target->shape) throw std::runtime_error("bce_loss: shape mismatch");
     size_t n = pred->numel();
+    if (n == 0) throw std::runtime_error("bce_loss requires non-empty tensors");
     double total = 0.0;
     for (size_t i = 0; i < n; ++i) {
         double p = std::clamp(pred->storage->get(i), 1e-7, 1.0 - 1e-7);
@@ -1577,7 +1696,7 @@ TensorPtr tensor_bce_loss(const TensorPtr& pred_in, const TensorPtr& target_in) 
     }
     DType dt = dtype_is_float(pred->dtype) ? pred->dtype : DType::F64;
     auto out = Tensor::from_flat({}, {total / static_cast<double>(n)}, dt, pred->requires_grad);
-    if (pred->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {pred};
         node->backward_fn = [pred, target, n](const TensorPtr& g) {
@@ -1599,6 +1718,7 @@ TensorPtr tensor_huber_loss(const TensorPtr& pred_in, const TensorPtr& target_in
     auto target = target_in->contiguous();
     if (pred->shape != target->shape) throw std::runtime_error("huber_loss: shape mismatch");
     size_t n = pred->numel();
+    if (n == 0) throw std::runtime_error("huber_loss requires non-empty tensors");
     double total = 0.0;
     for (size_t i = 0; i < n; ++i) {
         double diff = std::abs(pred->storage->get(i) - target->storage->get(i));
@@ -1607,7 +1727,7 @@ TensorPtr tensor_huber_loss(const TensorPtr& pred_in, const TensorPtr& target_in
     }
     DType dt = dtype_is_float(pred->dtype) ? pred->dtype : DType::F64;
     auto out = Tensor::from_flat({}, {total / static_cast<double>(n)}, dt, pred->requires_grad);
-    if (pred->requires_grad) {
+    if (out->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {pred};
         node->backward_fn = [pred, target, n, delta](const TensorPtr& g) {

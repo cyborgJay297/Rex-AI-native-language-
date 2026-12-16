@@ -1,5 +1,6 @@
 #include "vm/vm.hpp"
 #include "runtime/builtins.hpp"
+#include "runtime/int_math.hpp"
 #include "runtime/nn.hpp"
 
 #include <cmath>
@@ -13,7 +14,13 @@ BytecodeVM::BytecodeVM(std::ostream& out) : out_(out) {}
 namespace {
 
 Value vm_add(const Value& a, const Value& b) {
-    if (a.is_int() && b.is_int()) return Value(std::get<int64_t>(a.data) + std::get<int64_t>(b.data));
+    if (a.is_int() && b.is_int()) {
+        int64_t result = 0;
+        if (!checked_i64_add(std::get<int64_t>(a.data), std::get<int64_t>(b.data), result)) {
+            throw RuntimeError("VM: integer overflow in '+'");
+        }
+        return Value(result);
+    }
     if (a.is_number() && b.is_number()) return Value(a.as_double() + b.as_double());
     if (a.is_string() && b.is_string()) return Value(std::get<std::string>(a.data) + std::get<std::string>(b.data));
     if (a.is_tensor() && b.is_tensor()) return Value(tensor_add(std::get<TensorPtr>(a.data), std::get<TensorPtr>(b.data)));
@@ -21,14 +28,26 @@ Value vm_add(const Value& a, const Value& b) {
 }
 
 Value vm_sub(const Value& a, const Value& b) {
-    if (a.is_int() && b.is_int()) return Value(std::get<int64_t>(a.data) - std::get<int64_t>(b.data));
+    if (a.is_int() && b.is_int()) {
+        int64_t result = 0;
+        if (!checked_i64_sub(std::get<int64_t>(a.data), std::get<int64_t>(b.data), result)) {
+            throw RuntimeError("VM: integer overflow in '-'");
+        }
+        return Value(result);
+    }
     if (a.is_number() && b.is_number()) return Value(a.as_double() - b.as_double());
     if (a.is_tensor() && b.is_tensor()) return Value(tensor_sub(std::get<TensorPtr>(a.data), std::get<TensorPtr>(b.data)));
     throw RuntimeError("VM: invalid operands for '-'");
 }
 
 Value vm_mul(const Value& a, const Value& b) {
-    if (a.is_int() && b.is_int()) return Value(std::get<int64_t>(a.data) * std::get<int64_t>(b.data));
+    if (a.is_int() && b.is_int()) {
+        int64_t result = 0;
+        if (!checked_i64_mul(std::get<int64_t>(a.data), std::get<int64_t>(b.data), result)) {
+            throw RuntimeError("VM: integer overflow in '*'");
+        }
+        return Value(result);
+    }
     if (a.is_number() && b.is_number()) return Value(a.as_double() * b.as_double());
     if (a.is_tensor() && b.is_tensor()) return Value(tensor_mul(std::get<TensorPtr>(a.data), std::get<TensorPtr>(b.data)));
     throw RuntimeError("VM: invalid operands for '*'");
@@ -38,7 +57,11 @@ Value vm_div(const Value& a, const Value& b) {
     if (a.is_int() && b.is_int()) {
         int64_t d = std::get<int64_t>(b.data);
         if (d == 0) throw RuntimeError("Division by zero");
-        return Value(std::get<int64_t>(a.data) / d);
+        int64_t result = 0;
+        if (!checked_i64_div(std::get<int64_t>(a.data), d, result)) {
+            throw RuntimeError("VM: integer overflow in '/'");
+        }
+        return Value(result);
     }
     if (a.is_number() && b.is_number()) {
         double d = b.as_double();
@@ -53,7 +76,11 @@ Value vm_mod(const Value& a, const Value& b) {
     if (a.is_int() && b.is_int()) {
         int64_t d = std::get<int64_t>(b.data);
         if (d == 0) throw RuntimeError("Modulo by zero");
-        return Value(std::get<int64_t>(a.data) % d);
+        int64_t result = 0;
+        if (!checked_i64_mod(std::get<int64_t>(a.data), d, result)) {
+            throw RuntimeError("VM: modulo by zero");
+        }
+        return Value(result);
     }
     throw RuntimeError("VM: '%' requires integers");
 }
@@ -67,6 +94,17 @@ bool vm_eq(const Value& a, const Value& b) {
     return false;
 }
 
+template <typename Predicate>
+bool vm_relational(const Value& a, const Value& b, Predicate predicate) {
+    if (!a.is_number() || !b.is_number()) {
+        throw RuntimeError("VM: comparison operators require numeric operands");
+    }
+    if (a.is_int() && b.is_int()) {
+        return predicate(std::get<int64_t>(a.data), std::get<int64_t>(b.data));
+    }
+    return predicate(a.as_double(), b.as_double());
+}
+
 } // namespace
 
 Value BytecodeVM::execute(const BytecodeProgram& prog) {
@@ -76,6 +114,7 @@ Value BytecodeVM::execute(const BytecodeProgram& prog) {
 }
 
 Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, std::ostream& dbg_out) {
+    constexpr size_t kMaxCallFrames = 1024;
     std::string verr;
     if (!validate_bytecode(prog, verr)) {
         throw RuntimeError("Bytecode verification failed: " + verr);
@@ -255,7 +294,13 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
             }
             case OpCode::NEG: {
                 Value a = pop();
-                if (a.is_int()) stack.emplace_back(-std::get<int64_t>(a.data));
+                if (a.is_int()) {
+                    int64_t result = 0;
+                    if (!checked_i64_neg(std::get<int64_t>(a.data), result)) {
+                        throw RuntimeError("VM: integer overflow in unary '-'");
+                    }
+                    stack.emplace_back(result);
+                }
                 else if (a.is_float()) stack.emplace_back(-std::get<double>(a.data));
                 else throw RuntimeError("VM: invalid operand for unary '-'");
                 ++ip;
@@ -285,28 +330,28 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
             case OpCode::LT: {
                 Value b = pop();
                 Value a = pop();
-                stack.emplace_back(a.as_double() < b.as_double());
+                stack.emplace_back(vm_relational(a, b, [](auto lhs, auto rhs) { return lhs < rhs; }));
                 ++ip;
                 break;
             }
             case OpCode::LE: {
                 Value b = pop();
                 Value a = pop();
-                stack.emplace_back(a.as_double() <= b.as_double());
+                stack.emplace_back(vm_relational(a, b, [](auto lhs, auto rhs) { return lhs <= rhs; }));
                 ++ip;
                 break;
             }
             case OpCode::GT: {
                 Value b = pop();
                 Value a = pop();
-                stack.emplace_back(a.as_double() > b.as_double());
+                stack.emplace_back(vm_relational(a, b, [](auto lhs, auto rhs) { return lhs > rhs; }));
                 ++ip;
                 break;
             }
             case OpCode::GE: {
                 Value b = pop();
                 Value a = pop();
-                stack.emplace_back(a.as_double() >= b.as_double());
+                stack.emplace_back(vm_relational(a, b, [](auto lhs, auto rhs) { return lhs >= rhs; }));
                 ++ip;
                 break;
             }
@@ -344,6 +389,9 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
                         auto fn_env = std::make_shared<Environment>(global_env);
                         for (size_t i = 0; i < bcf.params.size(); ++i) {
                             fn_env->define(bcf.params[i], std::move(args[i]), true);
+                        }
+                        if (frames.size() >= kMaxCallFrames + 1) {
+                            throw RuntimeError("VM: maximum call depth exceeded");
                         }
                         frames.push_back(CallFrame{bcf.name, static_cast<uint32_t>(ip + 1), fn_env});
                         ip = bcf.entry_ip;

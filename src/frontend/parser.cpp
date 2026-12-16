@@ -8,6 +8,13 @@ namespace {
 struct ParseError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+constexpr size_t kMaxParseDepth = 256;
+
+struct DepthGuard {
+    size_t& depth;
+    explicit DepthGuard(size_t& value) : depth(value) { ++depth; }
+    ~DepthGuard() { --depth; }
+};
 } // namespace
 
 Parser::Parser(std::vector<Token> tokens, DiagnosticEngine& diags)
@@ -98,6 +105,9 @@ std::string Parser::parse_type_annotation() {
         ty += advance().lexeme;
         if (match(TokenKind::Less)) {
             ty += "<" + parse_type_annotation();
+            if (match(TokenKind::Comma)) {
+                ty += ", " + parse_type_annotation();
+            }
             consume(TokenKind::Greater, "E1001", "Expected '>' in generic type");
             ty += ">";
         }
@@ -107,6 +117,14 @@ std::string Parser::parse_type_annotation() {
     }
 
     if (match(TokenKind::LBracket)) {
+        if (match(TokenKind::RBracket)) {
+            ty = "array<" + ty + ">";
+            while (match(TokenKind::LBracket)) {
+                consume(TokenKind::RBracket, "E1004", "Expected ']' after array type");
+                ty = "array<" + ty + ">";
+            }
+            return ty;
+        }
         ty += "[";
         bool first = true;
         do {
@@ -140,6 +158,11 @@ Program Parser::parse() {
 }
 
 StmtPtr Parser::parse_declaration() {
+    if (declaration_depth_ >= kMaxParseDepth) {
+        diags_.error("E1017", "Maximum declaration nesting depth exceeded", peek().span);
+        throw ParseError("Maximum declaration nesting depth exceeded");
+    }
+    DepthGuard depth(declaration_depth_);
     if (match(TokenKind::KwImport)) return parse_import_stmt();
     if (match(TokenKind::KwFn)) return parse_fn_decl();
     if (match(TokenKind::KwStruct)) return parse_struct_decl();
@@ -505,6 +528,11 @@ StmtPtr Parser::parse_expr_or_assign_stmt() {
 }
 
 ExprPtr Parser::parse_expression(bool allow_struct_init) {
+    if (expression_depth_ >= kMaxParseDepth) {
+        diags_.error("E1018", "Maximum expression nesting depth exceeded", peek().span);
+        throw ParseError("Maximum expression nesting depth exceeded");
+    }
+    DepthGuard depth(expression_depth_);
     bool prev = allow_struct_init_;
     allow_struct_init_ = allow_struct_init;
     ExprPtr res = parse_pipeline();
@@ -514,7 +542,12 @@ ExprPtr Parser::parse_expression(bool allow_struct_init) {
 
 ExprPtr Parser::parse_pipeline() {
     ExprPtr expr = parse_or();
+    size_t chain_length = 0;
     while (match(TokenKind::PipeGt)) {
+        if (++chain_length > kMaxParseDepth) {
+            diags_.error("E1018", "Maximum expression complexity exceeded", previous().span);
+            throw ParseError("Maximum expression complexity exceeded");
+        }
         Token op = previous();
         ExprPtr right = parse_or();
         auto node = std::make_unique<PipelineExpr>();
@@ -528,7 +561,12 @@ ExprPtr Parser::parse_pipeline() {
 
 ExprPtr Parser::parse_or() {
     ExprPtr expr = parse_and();
+    size_t chain_length = 0;
     while (match(TokenKind::OrOr)) {
+        if (++chain_length > kMaxParseDepth) {
+            diags_.error("E1018", "Maximum expression complexity exceeded", previous().span);
+            throw ParseError("Maximum expression complexity exceeded");
+        }
         Token op = previous();
         ExprPtr right = parse_and();
         auto node = std::make_unique<BinaryExpr>();
@@ -543,7 +581,12 @@ ExprPtr Parser::parse_or() {
 
 ExprPtr Parser::parse_and() {
     ExprPtr expr = parse_equality();
+    size_t chain_length = 0;
     while (match(TokenKind::AndAnd)) {
+        if (++chain_length > kMaxParseDepth) {
+            diags_.error("E1018", "Maximum expression complexity exceeded", previous().span);
+            throw ParseError("Maximum expression complexity exceeded");
+        }
         Token op = previous();
         ExprPtr right = parse_equality();
         auto node = std::make_unique<BinaryExpr>();
@@ -558,7 +601,12 @@ ExprPtr Parser::parse_and() {
 
 ExprPtr Parser::parse_equality() {
     ExprPtr expr = parse_comparison();
+    size_t chain_length = 0;
     while (match(TokenKind::EqEq) || match(TokenKind::BangEq)) {
+        if (++chain_length > kMaxParseDepth) {
+            diags_.error("E1018", "Maximum expression complexity exceeded", previous().span);
+            throw ParseError("Maximum expression complexity exceeded");
+        }
         Token op = previous();
         ExprPtr right = parse_comparison();
         auto node = std::make_unique<BinaryExpr>();
@@ -573,8 +621,13 @@ ExprPtr Parser::parse_equality() {
 
 ExprPtr Parser::parse_comparison() {
     ExprPtr expr = parse_term();
+    size_t chain_length = 0;
     while (match(TokenKind::Less) || match(TokenKind::LessEq) ||
            match(TokenKind::Greater) || match(TokenKind::GreaterEq)) {
+        if (++chain_length > kMaxParseDepth) {
+            diags_.error("E1018", "Maximum expression complexity exceeded", previous().span);
+            throw ParseError("Maximum expression complexity exceeded");
+        }
         Token op = previous();
         ExprPtr right = parse_term();
         auto node = std::make_unique<BinaryExpr>();
@@ -589,7 +642,12 @@ ExprPtr Parser::parse_comparison() {
 
 ExprPtr Parser::parse_term() {
     ExprPtr expr = parse_factor();
+    size_t chain_length = 0;
     while (match(TokenKind::Plus) || match(TokenKind::Minus)) {
+        if (++chain_length > kMaxParseDepth) {
+            diags_.error("E1018", "Maximum expression complexity exceeded", previous().span);
+            throw ParseError("Maximum expression complexity exceeded");
+        }
         Token op = previous();
         ExprPtr right = parse_factor();
         auto node = std::make_unique<BinaryExpr>();
@@ -604,7 +662,12 @@ ExprPtr Parser::parse_term() {
 
 ExprPtr Parser::parse_factor() {
     ExprPtr expr = parse_unary();
+    size_t chain_length = 0;
     while (match(TokenKind::Star) || match(TokenKind::Slash) || match(TokenKind::Percent)) {
+        if (++chain_length > kMaxParseDepth) {
+            diags_.error("E1018", "Maximum expression complexity exceeded", previous().span);
+            throw ParseError("Maximum expression complexity exceeded");
+        }
         Token op = previous();
         ExprPtr right = parse_unary();
         auto node = std::make_unique<BinaryExpr>();
@@ -619,6 +682,11 @@ ExprPtr Parser::parse_factor() {
 
 ExprPtr Parser::parse_unary() {
     if (match(TokenKind::Bang) || match(TokenKind::Minus)) {
+        if (expression_depth_ >= kMaxParseDepth) {
+            diags_.error("E1018", "Maximum expression nesting depth exceeded", previous().span);
+            throw ParseError("Maximum expression nesting depth exceeded");
+        }
+        DepthGuard depth(expression_depth_);
         Token op = previous();
         auto node = std::make_unique<UnaryExpr>();
         node->span = op.span;
@@ -682,13 +750,21 @@ ExprPtr Parser::parse_primary() {
     if (match(TokenKind::IntLit)) {
         auto node = std::make_unique<IntLitExpr>();
         node->span = previous().span;
-        node->value = std::stoll(previous().lexeme);
+        try {
+            node->value = std::stoll(previous().lexeme);
+        } catch (const std::exception&) {
+            diags_.error("E1015", "Integer literal is out of range for i64", node->span);
+        }
         return node;
     }
     if (match(TokenKind::FloatLit)) {
         auto node = std::make_unique<FloatLitExpr>();
         node->span = previous().span;
-        node->value = std::stod(previous().lexeme);
+        try {
+            node->value = std::stod(previous().lexeme);
+        } catch (const std::exception&) {
+            diags_.error("E1016", "Floating-point literal is out of range for f64", node->span);
+        }
         return node;
     }
     if (match(TokenKind::StringLit)) {

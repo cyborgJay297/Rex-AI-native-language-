@@ -211,6 +211,7 @@ std::pair<DatasetPtr, DatasetPtr> DatasetValue::split(double train_ratio, uint64
         throw std::runtime_error("dataset_split ratio must be in (0, 1)");
     }
     int64_t N = size(), F = num_features();
+    if (N < 2) throw std::runtime_error("dataset_split requires at least 2 rows");
     std::vector<int64_t> idx(static_cast<size_t>(N));
     std::iota(idx.begin(), idx.end(), 0);
     std::mt19937_64 g(seed);
