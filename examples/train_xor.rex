@@ -31,7 +31,7 @@ while epoch < 200 {
 let final_loss = t_get(mse_loss(forward(XorNet, X), Y), [])
 print("Final loss:", final_loss)
 
-let model_path = "/tmp/rex_xor_example.rexm"
+let model_path = "rex_xor_example.rexm"
 save_model(XorNet, model_path)
 let loaded = load_model(model_path)
 let preds = infer loaded(X)

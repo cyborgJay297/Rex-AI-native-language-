@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
+if(POLICY CMP0207)
+  cmake_policy(SET CMP0207 NEW)
+endif()
 
 # =============================================================================
 # REX v4.1.0 - cross-platform build
@@ -200,3 +203,71 @@ if(REX_BUILD_TESTS)
   set_tests_properties(rex_unit_suite PROPERTIES TIMEOUT 900)
   set_tests_properties(rex_fuzz_suite PROPERTIES TIMEOUT 900)
 endif()
+
+include(GNUInstallDirs)
+if(WIN32)
+  install(TARGETS rex RUNTIME DESTINATION .)
+else()
+  install(TARGETS rex RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+install(FILES README.md LICENSE NOTICE DESTINATION .)
+install(DIRECTORY docs/ DESTINATION docs)
+install(DIRECTORY examples/ DESTINATION examples
+  PATTERN "testm.json" EXCLUDE)
+
+if(WIN32)
+  get_filename_component(REX_OPENSSL_PREFIX "${OPENSSL_INCLUDE_DIR}" DIRECTORY)
+  get_filename_component(REX_COMPILER_RUNTIME_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  get_filename_component(REX_TOOLCHAIN_PREFIX "${REX_COMPILER_RUNTIME_DIR}" DIRECTORY)
+  set(REX_OPENSSL_RUNTIME_DIR "${REX_OPENSSL_PREFIX}/bin")
+  set(_rex_runtime_install_code [=[
+    if(POLICY CMP0207)
+      cmake_policy(SET CMP0207 NEW)
+    endif()
+    file(GET_RUNTIME_DEPENDENCIES
+      EXECUTABLES "${CMAKE_INSTALL_PREFIX}/rex.exe"
+      DIRECTORIES "@REX_OPENSSL_RUNTIME_DIR@" "@REX_COMPILER_RUNTIME_DIR@"
+      RESOLVED_DEPENDENCIES_VAR _rex_resolved_dependencies
+      UNRESOLVED_DEPENDENCIES_VAR _rex_unresolved_dependencies
+      PRE_EXCLUDE_REGEXES "api-ms-win-.*" "ext-ms-win-.*"
+      POST_EXCLUDE_REGEXES ".*[Ww]indows.*")
+    foreach(_rex_dependency IN LISTS _rex_resolved_dependencies)
+      file(INSTALL
+        DESTINATION "${CMAKE_INSTALL_PREFIX}"
+        TYPE SHARED_LIBRARY
+        FILES "${_rex_dependency}")
+    endforeach()
+    set(_rex_license_dirs
+      "@REX_OPENSSL_PREFIX@/share/licenses/openssl"
+      "@REX_TOOLCHAIN_PREFIX@/share/licenses/gcc"
+      "@REX_TOOLCHAIN_PREFIX@/share/licenses/libgcc"
+      "@REX_TOOLCHAIN_PREFIX@/share/licenses/libstdc++"
+      "@REX_TOOLCHAIN_PREFIX@/share/licenses/libwinpthread")
+    foreach(_rex_license_dir IN LISTS _rex_license_dirs)
+      if(EXISTS "${_rex_license_dir}")
+        file(COPY "${_rex_license_dir}" DESTINATION "${CMAKE_INSTALL_PREFIX}/licenses")
+      endif()
+    endforeach()
+    if(_rex_unresolved_dependencies)
+      message(FATAL_ERROR
+        "REX installer has unresolved runtime dependencies: ${_rex_unresolved_dependencies}")
+    endif()
+  ]=])
+  string(CONFIGURE "${_rex_runtime_install_code}" _rex_runtime_install_code @ONLY)
+  install(CODE "${_rex_runtime_install_code}")
+endif()
+
+set(CPACK_PACKAGE_NAME "REX")
+set(CPACK_PACKAGE_VENDOR "REX Project")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "REX programming language and runtime")
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "REX")
+set(CPACK_PACKAGE_FILE_NAME "REX-${PROJECT_VERSION}-Windows-x64")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+if(WIN32)
+  set(CPACK_GENERATOR "NSIS")
+  set(CPACK_NSIS_DISPLAY_NAME "REX ${PROJECT_VERSION}")
+  set(CPACK_NSIS_MODIFY_PATH ON)
+  set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
+endif()
+include(CPack)
