@@ -39,6 +39,8 @@
 #include <sys/utsname.h>
 #endif
 
+extern "C" char** environ;
+
 namespace rex::platform {
 
 // ---------------------------------------------------------------------------
@@ -378,8 +380,7 @@ bool set_env(const std::string& name, const std::string& value) {
 
 std::map<std::string, std::string> environment_snapshot() {
     std::map<std::string, std::string> out;
-    extern char** environ;
-    for (char** e = environ; e && *e; ++e) {
+    for (char** e = ::environ; e && *e; ++e) {
         std::string kv(*e);
         auto eq = kv.find('=');
         if (eq == std::string::npos) continue;
