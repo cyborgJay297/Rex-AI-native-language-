@@ -82,7 +82,7 @@ void register_v4_builtins(std::shared_ptr<Environment> globals);
 
 void register_all_builtins(std::shared_ptr<Environment> globals) {
     auto def = [&](const std::string& name, std::function<Value(const std::vector<Value>&)> fn) {
-        globals->define(name, Value(FunctionValue{name, nullptr, nullptr, std::move(fn)}), false);
+        globals->define(name, Value(FunctionValue{name, nullptr, nullptr, std::move(fn), {}}), false);
     };
 
     // --- Core & Collection Builtins ---

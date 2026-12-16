@@ -39,15 +39,35 @@ bool values_equal(const Value& l, const Value& r) {
     return false;
 }
 
+void normalize_function_binding(Value& value, Environment* owner) {
+    if (!value.is_function()) return;
+    auto& function = std::get<FunctionValue>(value.data);
+    if (function.closure.get() == owner) {
+        function.weak_closure = function.closure;
+        function.closure.reset();
+    }
+}
+
+void materialize_function_closure(Value& value) {
+    if (!value.is_function()) return;
+    auto& function = std::get<FunctionValue>(value.data);
+    if (!function.closure) function.closure = function.weak_closure.lock();
+}
+
 } // namespace
 
 void Environment::define(const std::string& name, Value val, bool is_mutable) {
+    normalize_function_binding(val, this);
     bindings_[name] = Binding{std::move(val), is_mutable};
 }
 
 Value Environment::get(const std::string& name, const SourceSpan& span) const {
     auto it = bindings_.find(name);
-    if (it != bindings_.end()) return it->second.value;
+    if (it != bindings_.end()) {
+        Value value = it->second.value;
+        materialize_function_closure(value);
+        return value;
+    }
     if (parent_) return parent_->get(name, span);
     throw RuntimeError("Undefined identifier '" + name + "'", span);
 }
@@ -58,6 +78,7 @@ void Environment::assign(const std::string& name, Value val, const SourceSpan& s
         if (!it->second.is_mutable) {
             throw RuntimeError("Cannot reassign immutable binding '" + name + "' (declared with 'let'; use 'var' for mutable bindings)", span);
         }
+        normalize_function_binding(val, this);
         it->second.value = std::move(val);
         return;
     }
@@ -439,7 +460,9 @@ Value Interpreter::call_function(const FunctionValue& fn, const std::vector<Valu
             span
         );
     }
-    auto fn_env = std::make_shared<Environment>(fn.closure);
+    auto closure = fn.closure ? fn.closure : fn.weak_closure.lock();
+    if (!closure) throw RuntimeError("Function closure has expired", span);
+    auto fn_env = std::make_shared<Environment>(std::move(closure));
     for (size_t i = 0; i < args.size(); ++i) {
         fn_env->define(fn.decl->params[i].name, args[i], false);
     }

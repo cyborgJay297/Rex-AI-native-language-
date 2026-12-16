@@ -1,0 +1,170 @@
+name: Release builds
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: rex-linux-x64
+          - os: macos-latest
+            artifact: rex-macos
+          - os: windows-latest
+            artifact: rex-windows-x64-installer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Ubuntu build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libssl-dev
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja openssl@3
+
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openssl
+
+      - name: Build and test (Linux and macOS)
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          fi
+          cmake -S . -B build-cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREX_BUILD_TESTS=ON \
+            -DREX_BUILD_BENCHMARKS=OFF \
+            -DOPENSSL_USE_STATIC_LIBS=TRUE \
+            -DREX_WERROR=ON
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure
+
+      - name: Build and test (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build-cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREX_BUILD_TESTS=ON \
+            -DREX_BUILD_BENCHMARKS=OFF \
+            -DREX_WERROR=ON
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure
+
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress
+          $nsisDir = Join-Path ${env:ProgramFiles(x86)} "NSIS"
+          if (-not (Test-Path (Join-Path $nsisDir "makensis.exe"))) {
+            throw "NSIS installation was not found at $nsisDir"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+
+      - name: Package Linux and macOS archive
+        if: runner.os != 'Windows'
+        run: |
+          version=$(sed -n 's/^project(REX VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
+          test -n "$version"
+          arch="$(uname -m)"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            platform="macOS"
+          else
+            platform="Linux"
+          fi
+          mkdir -p staging dist
+          cmake --install build-cmake --prefix "staging/REX-${version}"
+          asset="dist/REX-${version}-${platform}-${arch}.tar.gz"
+          tar -C staging -czf "$asset" "REX-${version}"
+
+      - name: Package Windows installer
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          cpack --config build-cmake/CPackConfig.cmake -G NSIS -B dist
+          version=$(sed -n 's/^project(REX VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
+          test -n "$version"
+          asset="dist/REX-${version}-Windows-x64.exe"
+          test -f "$asset"
+
+      - name: Upload Linux artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/REX-*-Linux-*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload macOS artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/REX-*-macOS-*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Windows installer artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/REX-*-Windows-x64.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rex-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish verified version assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^project(REX VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
+          test -n "$version"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Release tag $GITHUB_REF_NAME does not match project version v$version" >&2
+            exit 1
+          fi
+          test -n "$(find dist -maxdepth 1 -type f -print -quit)"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "REX $version" --generate-notes --verify-tag
+          fi

@@ -26,6 +26,7 @@ struct FunctionValue {
     const FnDecl* decl = nullptr;
     std::shared_ptr<Environment> closure;
     std::function<Value(const std::vector<Value>&)> native_fn;
+    std::weak_ptr<Environment> weak_closure;
 };
 
 struct StructInstance {

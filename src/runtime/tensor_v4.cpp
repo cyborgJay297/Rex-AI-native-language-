@@ -168,7 +168,10 @@ TensorPtr tensor_layer_norm(const TensorPtr& x_in, double eps) {
     if (req_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {x};
-        node->backward_fn = [x, out, rows, last_dim, inv_stds](const TensorPtr& g) {
+        std::weak_ptr<Tensor> weak_out = out;
+        node->backward_fn = [x, weak_out, rows, last_dim, inv_stds](const TensorPtr& g) {
+            auto out = weak_out.lock();
+            if (!out) throw std::runtime_error("autograd output tensor expired before backward");
             x->ensure_grad();
             double N = static_cast<double>(last_dim);
             for (size_t r = 0; r < rows; ++r) {
