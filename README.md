@@ -1,6 +1,6 @@
 
 
-# UNFINISH PROJECT PLEASE USE IF  YOU WANT AND PUSH ISSUES IF YOU FOUND 
+# Unfinished project — use at your own risk
 
 
 # REX Programming Language (v4.0.0)
