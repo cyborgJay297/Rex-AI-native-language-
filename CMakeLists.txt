@@ -4,7 +4,7 @@ if(POLICY CMP0207)
 endif()
 
 # =============================================================================
-# REX v4.1.0 - cross-platform build
+# REX v4.1.1 - cross-platform build
 # =============================================================================
 # Primary target : Windows 11 x64 (MSVC or MinGW-w64 via MSYS2/UCRT64)
 # Secondary      : Linux x86-64, macOS
@@ -19,7 +19,7 @@ endif()
 #   -DREX_ENABLE_VULKAN=ON   requires the Vulkan SDK
 # =============================================================================
 
-project(REX VERSION 4.1.0 LANGUAGES CXX)
+project(REX VERSION 4.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

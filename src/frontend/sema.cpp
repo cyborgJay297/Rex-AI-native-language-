@@ -355,11 +355,22 @@ void SemanticAnalyzer::check_stmt(const Stmt* stmt,
     } else if (auto* s = dynamic_cast<const IndexAssignStmt*>(stmt)) {
         TypePtr target_ty = check_expr(s->target.get(), scope);
         TypePtr idx_ty = check_expr(s->index.get(), scope);
-        check_expr(s->value.get(), scope);
-        if (idx_ty->kind != TypeKind::I64 && idx_ty->kind != TypeKind::Any && idx_ty->kind != TypeKind::Unknown) {
-            diags_.error("E2015", "Array index must be 'i64', got '" + idx_ty->to_string() + "'", s->span);
-        }
-        if (target_ty->kind != TypeKind::Array && target_ty->kind != TypeKind::Any && target_ty->kind != TypeKind::Unknown) {
+        TypePtr value_ty = check_expr(s->value.get(), scope);
+        if (target_ty->kind == TypeKind::Array) {
+            if (idx_ty->kind != TypeKind::I64 && idx_ty->kind != TypeKind::Any && idx_ty->kind != TypeKind::Unknown) {
+                diags_.error("E2015", "Array index must be 'i64', got '" + idx_ty->to_string() + "'", s->span);
+            }
+            if (target_ty->elem_type && !is_assignable(target_ty->elem_type, value_ty)) {
+                diags_.error("E2010", "Array element type mismatch", s->span);
+            }
+        } else if (target_ty->kind == TypeKind::Map) {
+            if (idx_ty->kind != TypeKind::Str && idx_ty->kind != TypeKind::Any && idx_ty->kind != TypeKind::Unknown) {
+                diags_.error("E2015", "Map key must be 'str', got '" + idx_ty->to_string() + "'", s->span);
+            }
+            if (target_ty->elem_type && !is_assignable(target_ty->elem_type, value_ty)) {
+                diags_.error("E2010", "Map value type mismatch", s->span);
+            }
+        } else if (target_ty->kind != TypeKind::Any && target_ty->kind != TypeKind::Unknown) {
             diags_.error("E2014", "Cannot index-assign into value of type '" + target_ty->to_string() + "'", s->span);
         }
     } else if (auto* s = dynamic_cast<const MemberAssignStmt*>(stmt)) {
@@ -468,10 +479,12 @@ void SemanticAnalyzer::check_stmt(const Stmt* stmt,
         }
 
         bool prev_in_fn = in_function_;
+        int prev_loop_depth = loop_depth_;
         TypePtr prev_ret = current_return_type_;
         std::string prev_name = current_fn_name_;
 
         in_function_ = true;
+        loop_depth_ = 0;
         current_fn_name_ = fn->name;
         current_return_type_ = fn_ty ? fn_ty->return_type : Type::make(TypeKind::Any);
 
@@ -490,6 +503,7 @@ void SemanticAnalyzer::check_stmt(const Stmt* stmt,
         }
 
         in_function_ = prev_in_fn;
+        loop_depth_ = prev_loop_depth;
         current_return_type_ = prev_ret;
         current_fn_name_ = prev_name;
     } else if (dynamic_cast<const StructDecl*>(stmt) || dynamic_cast<const EnumDecl*>(stmt)) {
@@ -661,10 +675,13 @@ TypePtr SemanticAnalyzer::check_expr(const Expr* expr, std::shared_ptr<SemaScope
     }
 
     if (auto* e = dynamic_cast<const MapLitExpr*>(expr)) {
+        TypePtr value_type = Type::make(TypeKind::Unknown);
         for (const auto& kv : e->entries) {
-            check_expr(kv.value.get(), scope);
+            TypePtr next = check_expr(kv.value.get(), scope);
+            if (value_type->kind == TypeKind::Unknown) value_type = next;
+            else if (!is_assignable(value_type, next)) value_type = Type::make(TypeKind::Any);
         }
-        return Type::make(TypeKind::Any);
+        return Type::make_map(value_type);
     }
 
     if (auto* e = dynamic_cast<const ArrayLitExpr*>(expr)) {
@@ -686,10 +703,16 @@ TypePtr SemanticAnalyzer::check_expr(const Expr* expr, std::shared_ptr<SemaScope
     if (auto* e = dynamic_cast<const IndexExpr*>(expr)) {
         TypePtr target_ty = check_expr(e->target.get(), scope);
         TypePtr idx_ty = check_expr(e->index.get(), scope);
-        if (idx_ty->kind != TypeKind::I64 && idx_ty->kind != TypeKind::Any && idx_ty->kind != TypeKind::Unknown) {
-            diags_.error("E2015", "Array index must be 'i64', got '" + idx_ty->to_string() + "'", e->span);
-        }
         if (target_ty->kind == TypeKind::Array) {
+            if (idx_ty->kind != TypeKind::I64 && idx_ty->kind != TypeKind::Any && idx_ty->kind != TypeKind::Unknown) {
+                diags_.error("E2015", "Array index must be 'i64', got '" + idx_ty->to_string() + "'", e->span);
+            }
+            return target_ty->elem_type ? target_ty->elem_type : Type::make(TypeKind::Any);
+        }
+        if (target_ty->kind == TypeKind::Map) {
+            if (idx_ty->kind != TypeKind::Str && idx_ty->kind != TypeKind::Any && idx_ty->kind != TypeKind::Unknown) {
+                diags_.error("E2015", "Map key must be 'str', got '" + idx_ty->to_string() + "'", e->span);
+            }
             return target_ty->elem_type ? target_ty->elem_type : Type::make(TypeKind::Any);
         }
         if (target_ty->kind != TypeKind::Any && target_ty->kind != TypeKind::Unknown) {

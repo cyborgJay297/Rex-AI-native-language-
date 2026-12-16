@@ -38,12 +38,20 @@ DatasetPtr dataset_load_jsonl(const std::string& path,
         for (const auto& fk : feature_keys) {
             auto it = obj.find(fk);
             if (it == obj.end()) throw std::runtime_error("JSONL missing feature key '" + fk + "'");
-            x_data.push_back(it->second.is_double() ? std::get<double>(it->second.data) : static_cast<double>(std::get<int64_t>(it->second.data)));
+            if (!it->second.is_double() && !it->second.is_int()) {
+                throw std::runtime_error("JSONL feature key '" + fk + "' must contain a number");
+            }
+            x_data.push_back(it->second.is_double() ? std::get<double>(it->second.data)
+                                                    : static_cast<double>(std::get<int64_t>(it->second.data)));
         }
         if (!label_key.empty()) {
             auto it = obj.find(label_key);
             if (it == obj.end()) throw std::runtime_error("JSONL missing label key '" + label_key + "'");
-            y_data.push_back(it->second.is_double() ? std::get<double>(it->second.data) : static_cast<double>(std::get<int64_t>(it->second.data)));
+            if (!it->second.is_double() && !it->second.is_int()) {
+                throw std::runtime_error("JSONL label key '" + label_key + "' must contain a number");
+            }
+            y_data.push_back(it->second.is_double() ? std::get<double>(it->second.data)
+                                                    : static_cast<double>(std::get<int64_t>(it->second.data)));
         }
         ++rows;
     }
@@ -276,13 +284,21 @@ TensorPtr load_wav_audio(const std::string& path) {
     size_t pos = 12;
     size_t data_off = 0, data_sz = 0;
     while (pos + 8 <= buf.size()) {
-        uint32_t csz = static_cast<uint32_t>(buf[pos + 4] | (buf[pos + 5] << 8) | (buf[pos + 6] << 16) | (buf[pos + 7] << 24));
+        uint32_t csz = static_cast<uint32_t>(buf[pos + 4]) |
+                       (static_cast<uint32_t>(buf[pos + 5]) << 8) |
+                       (static_cast<uint32_t>(buf[pos + 6]) << 16) |
+                       (static_cast<uint32_t>(buf[pos + 7]) << 24);
         if (std::memcmp(buf.data() + pos, "data", 4) == 0) {
             data_off = pos + 8;
-            data_sz = std::min<size_t>(csz, buf.size() - data_off);
+            if (csz > buf.size() - data_off) throw std::runtime_error("Truncated WAV data chunk");
+            data_sz = csz;
             break;
         }
-        pos += 8 + csz;
+        const size_t remaining = buf.size() - pos;
+        if (csz > remaining - 8) throw std::runtime_error("Truncated WAV chunk");
+        const size_t padded_size = static_cast<size_t>(csz) + (csz & 1U);
+        if (padded_size > remaining - 8) throw std::runtime_error("Truncated WAV chunk");
+        pos += 8 + padded_size;
     }
     if (data_off == 0) throw std::runtime_error("WAV file missing data chunk");
     size_t total_samples = data_sz / (2 * channels);

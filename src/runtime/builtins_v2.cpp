@@ -12,6 +12,7 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 namespace rex {
@@ -57,32 +58,62 @@ Value json_to_value(const JsonValue& j) {
     return Value(mp);
 }
 
-JsonValue value_to_json(const Value& v) {
+class JsonVisitGuard {
+public:
+    JsonVisitGuard(std::unordered_set<const void*>& active, const void* value)
+        : active_(active), value_(value) {
+        if (!active_.insert(value_).second) {
+            throw RuntimeError("json_stringify cannot serialize cyclic values");
+        }
+    }
+    ~JsonVisitGuard() { active_.erase(value_); }
+
+private:
+    std::unordered_set<const void*>& active_;
+    const void* value_;
+};
+
+JsonValue value_to_json_impl(const Value& v, std::unordered_set<const void*>& active, size_t depth) {
+    if (depth >= 256) throw RuntimeError("json_stringify maximum nesting depth exceeded");
     if (v.is_null()) return JsonValue(nullptr);
     if (v.is_bool()) return JsonValue(std::get<bool>(v.data));
     if (v.is_int()) return JsonValue(std::get<int64_t>(v.data));
     if (v.is_float()) return JsonValue(std::get<double>(v.data));
     if (v.is_string()) return JsonValue(std::get<std::string>(v.data));
     if (v.is_array()) {
+        const auto& values = std::get<ArrayPtr>(v.data);
+        if (!values) throw RuntimeError("json_stringify cannot serialize a null array");
+        JsonVisitGuard guard(active, values.get());
         JsonArray arr;
-        for (const auto& el : *std::get<ArrayPtr>(v.data)) arr.push_back(value_to_json(el));
+        for (const auto& el : *values) arr.push_back(value_to_json_impl(el, active, depth + 1));
         return JsonValue(std::move(arr));
     }
     if (v.is_map()) {
+        const auto& values = std::get<MapPtr>(v.data);
+        if (!values) throw RuntimeError("json_stringify cannot serialize a null map");
+        JsonVisitGuard guard(active, values.get());
         JsonObject obj;
-        for (const auto& [k, val] : *std::get<MapPtr>(v.data)) {
-            obj[k] = value_to_json(val);
+        for (const auto& [k, val] : *values) {
+            obj[k] = value_to_json_impl(val, active, depth + 1);
         }
         return JsonValue(std::move(obj));
     }
     if (v.is_struct()) {
+        const auto& value = std::get<StructPtr>(v.data);
+        if (!value) throw RuntimeError("json_stringify cannot serialize a null struct");
+        JsonVisitGuard guard(active, value.get());
         JsonObject obj;
-        for (const auto& [k, val] : std::get<StructPtr>(v.data)->fields) {
-            obj[k] = value_to_json(val);
+        for (const auto& [k, val] : value->fields) {
+            obj[k] = value_to_json_impl(val, active, depth + 1);
         }
         return JsonValue(std::move(obj));
     }
     return JsonValue(v.to_string());
+}
+
+JsonValue value_to_json(const Value& value) {
+    std::unordered_set<const void*> active;
+    return value_to_json_impl(value, active, 0);
 }
 
 std::map<std::string, std::string> map_to_headers(const Value& v) {
@@ -209,13 +240,23 @@ void register_v2_builtins(const std::shared_ptr<Environment>& env) {
         if (args.size() < 5 || args.size() > 6 || !args[0].is_tensor()) {
             throw RuntimeError("batch_norm(x, gamma, beta, running_mean, running_var, training?)");
         }
-        bool tr = (args.size() == 6 && args[5].is_bool()) ? std::get<bool>(args[5].data) : true;
+        auto optional_tensor = [](const Value& value, const char* name) -> TensorPtr {
+            if (value.is_null()) return nullptr;
+            if (!value.is_tensor()) {
+                throw RuntimeError(std::string("batch_norm ") + name + " must be a tensor or null");
+            }
+            return std::get<TensorPtr>(value.data);
+        };
+        if (args.size() == 6 && !args[5].is_bool()) {
+            throw RuntimeError("batch_norm training flag must be bool");
+        }
+        bool tr = args.size() == 6 ? std::get<bool>(args[5].data) : true;
         return Value(tensor_batch_norm(
             std::get<TensorPtr>(args[0].data),
-            std::get<TensorPtr>(args[1].data),
-            std::get<TensorPtr>(args[2].data),
-            std::get<TensorPtr>(args[3].data),
-            std::get<TensorPtr>(args[4].data),
+            optional_tensor(args[1], "gamma"),
+            optional_tensor(args[2], "beta"),
+            optional_tensor(args[3], "running_mean"),
+            optional_tensor(args[4], "running_var"),
             tr
         ));
     });

@@ -1,5 +1,6 @@
 #include <chrono>
 #include "runtime/interpreter.hpp"
+#include "runtime/int_math.hpp"
 
 #include "runtime/builtins.hpp"
 #include "runtime/dataset.hpp"
@@ -181,7 +182,10 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
         Value target = eval_expr(s->target.get(), env);
         Value idx = eval_expr(s->index.get(), env);
         Value val = eval_expr(s->value.get(), env);
-        if (target.is_array() && idx.is_int()) {
+        if (target.is_map() && idx.is_string()) {
+            auto& map = *std::get<MapPtr>(target.data);
+            map[std::get<std::string>(idx.data)] = std::move(val);
+        } else if (target.is_array() && idx.is_int()) {
             auto& vec = *std::get<ArrayPtr>(target.data);
             int64_t i = idx.as_int();
             if (i < 0 || static_cast<size_t>(i) >= vec.size()) {
@@ -189,7 +193,7 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
             }
             vec[static_cast<size_t>(i)] = std::move(val);
         } else {
-            throw RuntimeError("Index assignment requires an array and integer index", s->span);
+            throw RuntimeError("Index assignment requires an array with integer index or a map with string key", s->span);
         }
     } else if (auto* s = dynamic_cast<const MemberAssignStmt*>(stmt)) {
         Value target = eval_expr(s->target.get(), env);
@@ -570,7 +574,7 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
             return it->second;
         }
         if (!target.is_array() || !idx.is_int()) {
-            throw RuntimeError("Indexing requires an array and an integer index", e->span);
+            throw RuntimeError("Indexing requires an array with integer index or a map with string key", e->span);
         }
         const auto& vec = *std::get<ArrayPtr>(target.data);
         int64_t i = std::get<int64_t>(idx.data);
@@ -595,7 +599,13 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
         Value v = eval_expr(e->operand.get(), env);
         if (e->op == "!") return Value(!v.is_truthy());
         if (e->op == "-") {
-            if (v.is_int()) return Value(-std::get<int64_t>(v.data));
+            if (v.is_int()) {
+                int64_t result = 0;
+                if (!checked_i64_neg(std::get<int64_t>(v.data), result)) {
+                    throw RuntimeError("Integer overflow in unary '-'", e->span);
+                }
+                return Value(result);
+            }
             if (v.is_float()) return Value(-std::get<double>(v.data));
             if (v.is_tensor()) return Value(tensor_neg(std::get<TensorPtr>(v.data)));
             throw RuntimeError("Unary '-' requires a numeric or tensor operand", e->span);
@@ -639,7 +649,11 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
                 return Value(std::get<std::string>(l.data) + std::get<std::string>(r.data));
             }
             if (l.is_int() && r.is_int()) {
-                return Value(std::get<int64_t>(l.data) + std::get<int64_t>(r.data));
+                int64_t result = 0;
+                if (!checked_i64_add(std::get<int64_t>(l.data), std::get<int64_t>(r.data), result)) {
+                    throw RuntimeError("Integer overflow in '+'", e->span);
+                }
+                return Value(result);
             }
             if (l.is_number() && r.is_number()) {
                 return Value(l.as_double() + r.as_double());
@@ -647,26 +661,48 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
             throw RuntimeError("Operator '+' requires two numbers, two strings, or tensors", e->span);
         }
         if (e->op == "-") {
-            if (l.is_int() && r.is_int()) return Value(std::get<int64_t>(l.data) - std::get<int64_t>(r.data));
+            if (l.is_int() && r.is_int()) {
+                int64_t result = 0;
+                if (!checked_i64_sub(std::get<int64_t>(l.data), std::get<int64_t>(r.data), result)) {
+                    throw RuntimeError("Integer overflow in '-'", e->span);
+                }
+                return Value(result);
+            }
             if (l.is_number() && r.is_number()) return Value(l.as_double() - r.as_double());
             throw RuntimeError("Operator '-' requires numeric or tensor operands", e->span);
         }
         if (e->op == "*") {
-            if (l.is_int() && r.is_int()) return Value(std::get<int64_t>(l.data) * std::get<int64_t>(r.data));
+            if (l.is_int() && r.is_int()) {
+                int64_t result = 0;
+                if (!checked_i64_mul(std::get<int64_t>(l.data), std::get<int64_t>(r.data), result)) {
+                    throw RuntimeError("Integer overflow in '*'", e->span);
+                }
+                return Value(result);
+            }
             if (l.is_number() && r.is_number()) return Value(l.as_double() * r.as_double());
             throw RuntimeError("Operator '*' requires numeric or tensor operands", e->span);
         }
         if (e->op == "/") {
             if (!l.is_number() || !r.is_number()) throw RuntimeError("Operator '/' requires numeric or tensor operands", e->span);
             if (r.as_double() == 0.0) throw RuntimeError("Division by zero", e->span);
-            if (l.is_int() && r.is_int()) return Value(std::get<int64_t>(l.data) / std::get<int64_t>(r.data));
+            if (l.is_int() && r.is_int()) {
+                int64_t result = 0;
+                if (!checked_i64_div(std::get<int64_t>(l.data), std::get<int64_t>(r.data), result)) {
+                    throw RuntimeError("Integer overflow in '/'", e->span);
+                }
+                return Value(result);
+            }
             return Value(l.as_double() / r.as_double());
         }
         if (e->op == "%") {
             if (l.is_int() && r.is_int()) {
                 int64_t rv = std::get<int64_t>(r.data);
                 if (rv == 0) throw RuntimeError("Modulo by zero", e->span);
-                return Value(std::get<int64_t>(l.data) % rv);
+                int64_t result = 0;
+                if (!checked_i64_mod(std::get<int64_t>(l.data), rv, result)) {
+                    throw RuntimeError("Modulo by zero", e->span);
+                }
+                return Value(result);
             }
             throw RuntimeError("Operator '%' requires integer operands", e->span);
         }
@@ -675,6 +711,14 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
         if (e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=") {
             if (!l.is_number() || !r.is_number()) {
                 throw RuntimeError("Comparison operator '" + e->op + "' requires numeric operands", e->span);
+            }
+            if (l.is_int() && r.is_int()) {
+                int64_t li = std::get<int64_t>(l.data);
+                int64_t ri = std::get<int64_t>(r.data);
+                if (e->op == "<") return Value(li < ri);
+                if (e->op == "<=") return Value(li <= ri);
+                if (e->op == ">") return Value(li > ri);
+                return Value(li >= ri);
             }
             double ld = l.as_double();
             double rd = r.as_double();

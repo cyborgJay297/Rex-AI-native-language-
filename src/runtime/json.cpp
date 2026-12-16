@@ -9,6 +9,8 @@ namespace rex {
 
 namespace {
 
+constexpr size_t kMaxJsonDepth = 256;
+
 class JsonParser {
 public:
     explicit JsonParser(const std::string& src) : src_(src) {}
@@ -45,14 +47,17 @@ private:
         return c;
     }
 
-    JsonValue parse_value() {
+    JsonValue parse_value(size_t depth = 0) {
+        if (depth >= kMaxJsonDepth) {
+            throw std::runtime_error("JSON parse error: maximum nesting depth exceeded");
+        }
         skip_ws();
         char c = peek();
         if (c == 'n') return parse_null();
         if (c == 't' || c == 'f') return parse_bool();
         if (c == '"') return JsonValue(parse_string());
-        if (c == '[') return parse_array();
-        if (c == '{') return parse_object();
+        if (c == '[') return parse_array(depth);
+        if (c == '{') return parse_object(depth);
         if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parse_number();
         throw std::runtime_error(std::string("JSON parse error: unexpected character '") + c + "'");
     }
@@ -146,7 +151,7 @@ private:
         }
     }
 
-    JsonValue parse_array() {
+    JsonValue parse_array(size_t depth) {
         get(); // '['
         JsonArray arr;
         skip_ws();
@@ -155,7 +160,7 @@ private:
             return JsonValue(std::move(arr));
         }
         while (true) {
-            arr.push_back(parse_value());
+            arr.push_back(parse_value(depth + 1));
             skip_ws();
             char c = get();
             if (c == ']') break;
@@ -164,7 +169,7 @@ private:
         return JsonValue(std::move(arr));
     }
 
-    JsonValue parse_object() {
+    JsonValue parse_object(size_t depth) {
         get(); // '{'
         JsonObject obj;
         skip_ws();
@@ -177,7 +182,7 @@ private:
             std::string key = parse_string();
             skip_ws();
             if (get() != ':') throw std::runtime_error("JSON parse error: expected ':' after object key");
-            obj[std::move(key)] = parse_value();
+            obj[std::move(key)] = parse_value(depth + 1);
             skip_ws();
             char c = get();
             if (c == '}') break;

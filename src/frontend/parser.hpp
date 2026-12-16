@@ -62,6 +62,8 @@ private:
     std::vector<Token> tokens_;
     DiagnosticEngine& diags_;
     size_t pos_ = 0;
+    size_t declaration_depth_ = 0;
+    size_t expression_depth_ = 0;
     bool allow_struct_init_ = true;
 };
 

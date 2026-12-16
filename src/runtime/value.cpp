@@ -1,8 +1,47 @@
 #include "runtime/value.hpp"
 
 #include <sstream>
+#include <unordered_set>
 
 namespace rex {
+
+namespace {
+
+std::string value_to_string(const Value& value, std::unordered_set<const void*>& active) {
+    if (value.is_array()) {
+        const auto& array = std::get<ArrayPtr>(value.data);
+        if (!array) return "[]";
+        if (!active.insert(array.get()).second) return "[<cycle>]";
+        std::ostringstream oss;
+        oss << "[";
+        for (size_t i = 0; i < array->size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << value_to_string((*array)[i], active);
+        }
+        oss << "]";
+        active.erase(array.get());
+        return oss.str();
+    }
+    if (value.is_map()) {
+        const auto& map = std::get<MapPtr>(value.data);
+        if (!map) return "{}";
+        if (!active.insert(map.get()).second) return "{<cycle>}";
+        std::ostringstream oss;
+        oss << "{";
+        bool first = true;
+        for (const auto& [key, nested] : *map) {
+            if (!first) oss << ", ";
+            first = false;
+            oss << "\"" << key << "\": " << value_to_string(nested, active);
+        }
+        oss << "}";
+        active.erase(map.get());
+        return oss.str();
+    }
+    return value.to_string();
+}
+
+} // namespace
 
 bool Value::is_truthy() const {
     if (is_null()) return false;
@@ -37,6 +76,10 @@ std::string Value::type_name() const {
 }
 
 std::string Value::to_string() const {
+    if (is_array() || is_map()) {
+        std::unordered_set<const void*> active;
+        return value_to_string(*this, active);
+    }
     if (is_null()) return "null";
     if (is_bool()) return std::get<bool>(data) ? "true" : "false";
     if (is_int()) return std::to_string(std::get<int64_t>(data));
@@ -46,17 +89,6 @@ std::string Value::to_string() const {
         return oss.str();
     }
     if (is_string()) return std::get<std::string>(data);
-    if (is_array()) {
-        const auto& vec = *std::get<ArrayPtr>(data);
-        std::ostringstream oss;
-        oss << "[";
-        for (size_t i = 0; i < vec.size(); ++i) {
-            if (i > 0) oss << ", ";
-            oss << vec[i].to_string();
-        }
-        oss << "]";
-        return oss.str();
-    }
     if (is_function()) return "<fn " + std::get<FunctionValue>(data).name + ">";
     if (is_struct()) {
         const auto& s = *std::get<StructPtr>(data);
@@ -72,19 +104,6 @@ std::string Value::to_string() const {
     if (is_model()) return std::get<ModelPtr>(data)->to_string();
     if (is_optimizer()) return std::get<OptimizerPtr>(data)->to_string();
     if (is_layer()) return std::get<LayerPtr>(data)->describe();
-    if (is_map()) {
-        const auto& m = *std::get<MapPtr>(data);
-        std::ostringstream oss;
-        oss << "{";
-        bool first = true;
-        for (const auto& [k, v] : m) {
-            if (!first) oss << ", ";
-            first = false;
-            oss << "\"" << k << "\": " << v.to_string();
-        }
-        oss << "}";
-        return oss.str();
-    }
     if (is_dataset_stream()) return std::get<DatasetStreamPtr>(data)->to_string();
     return "<unknown>";
 }
