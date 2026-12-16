@@ -8,6 +8,24 @@
 
 **License:** Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for third-party and dataset attributions.
 
+## Disclaimer
+
+REX is early-stage software provided under the terms of the Apache License 2.0.
+It is provided "AS IS," without warranties or conditions; see sections 7 and 8
+of [`LICENSE`](LICENSE). To the extent permitted by applicable law, contributors
+are not liable for damages arising from use of, or inability to use, REX.
+Nothing in this README limits rights or liabilities that cannot legally be
+limited or changes the terms of the license.
+
+You are responsible for evaluating, testing, securing, and monitoring REX
+before use; validating its outputs (including AI/model outputs); protecting
+your data and backups; and complying with applicable laws and third-party
+licenses. REX is not represented as production-ready. Do not rely on it for
+safety-critical or other high-impact decisions without appropriate independent
+review. No guarantee is made about accuracy, security, availability, support,
+or compatibility. This notice is informational and does not guarantee
+protection from legal claims; seek qualified legal advice about your situation.
+
 ## v4.1.1 maintenance release
 
 This patch release focuses on correctness and robustness across the CLI,
