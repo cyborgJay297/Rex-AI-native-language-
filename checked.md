@@ -28,6 +28,7 @@ Verified on Windows x86_64 with MSYS2 UCRT64 GCC 16.2.0, CMake/Ninja, C++20, Ope
 - Replaced autograd callbacks' strong captures of their own outputs with weak references, preventing self-owning cycles in unary operations, softmax, and layer normalization.
 - Broke function-binding ownership cycles by weakly retaining a function's own defining environment and restoring it when the function is read.
 - Updated CMake-built native executables to link the exact OpenSSL linker files found by CMake, fixing native builds on systems where OpenSSL is outside the default linker search path.
+- Added static Unix OpenSSL's private linker dependencies from `pkg-config`, so the native-build test also works in portable release builds.
 
 ## Unfinished Code and Remaining Boundaries
 
@@ -99,8 +100,9 @@ These are verified implementation boundaries, not claims that the incomplete fea
 ### Continuous integration status
 
 - The Windows and Ubuntu CI workflow was merged to `main` through PR #2; both hosted jobs passed. The Ubuntu run exposed two POSIX compilation/linkage errors, which were fixed before merge.
-- Hosted CI for commit `2621ca1` passed on Ubuntu, macOS, and Windows; the ASan/UBSan job and 60-second fuzz job also passed. [CI run](https://github.com/cyborgJay297/Rex-AI-native-language-/actions/runs/49755579370).
-- Multi-platform Linux/macOS release archives are configured in `.github/workflows/release.yml`; they have not yet been published or broadly tested on clean machines.
+- Hosted CI for commit `f3cffe0` passed on Ubuntu, macOS, and Windows; the ASan/UBSan job and 60-second fuzz job also passed. [CI run](https://github.com/cyborgJay297/Rex-AI-native-language-/actions/runs/49758534877).
+- A manual release-workflow dispatch for `f3cffe0` built and uploaded Linux/macOS archives and the Windows installer; the publish job was skipped because this was a branch dispatch. This verifies runner packaging, not installation on clean machines. [Release build](https://github.com/cyborgJay297/Rex-AI-native-language-/actions/runs/49758995668).
+- Multi-platform release assets have not been published or broadly tested on clean machines.
 
 ## Evidence Limits
 
