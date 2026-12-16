@@ -519,6 +519,27 @@ void run_v4_tests(int& passed, int& failed) {
             return rex::tensor_sum(sq);
         }, x, v);
         check(std::fabs(jvp->get_flat(0) - 4.0) < 1e-3, "v4.0.0: tensor_jvp_fd directional derivative accurate");
+
+        std::weak_ptr<rex::Tensor> unary_output;
+        {
+            auto grad_x = rex::Tensor::from_flat({2}, {1.0, 2.0}, rex::DType::F64, true);
+            unary_output = rex::tensor_exp(grad_x);
+        }
+        check(unary_output.expired(), "autograd: unary output releases without a reference cycle");
+
+        std::weak_ptr<rex::Tensor> softmax_output;
+        {
+            auto grad_x = rex::Tensor::from_flat({1, 2}, {1.0, 2.0}, rex::DType::F64, true);
+            softmax_output = rex::tensor_softmax(grad_x);
+        }
+        check(softmax_output.expired(), "autograd: softmax output releases without a reference cycle");
+
+        std::weak_ptr<rex::Tensor> layer_norm_output;
+        {
+            auto grad_x = rex::Tensor::from_flat({1, 2}, {1.0, 2.0}, rex::DType::F64, true);
+            layer_norm_output = rex::tensor_layer_norm(grad_x);
+        }
+        check(layer_norm_output.expired(), "autograd: layer_norm output releases without a reference cycle");
     }
 
     // 8. Deep Learning v4: MHA, TransformerBlock, LSTM, GRU, EarlyStopping, Distributed AllReduce

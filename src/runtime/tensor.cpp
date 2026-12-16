@@ -1081,7 +1081,10 @@ TensorPtr unary_op(const TensorPtr& a_in, Fwd fwd, Bwd bwd) {
     if (a->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {a};
-        node->backward_fn = [a, out, bwd](const TensorPtr& g) {
+        std::weak_ptr<Tensor> weak_out = out;
+        node->backward_fn = [a, weak_out, bwd](const TensorPtr& g) {
+            auto out = weak_out.lock();
+            if (!out) throw std::runtime_error("autograd output tensor expired before backward");
             a->ensure_grad();
             for (size_t i = 0; i < g->numel(); ++i) {
                 a->grad_add_flat(i, g->get_flat(i) * bwd(a->storage->get(i), out->storage->get(i)));
@@ -1197,7 +1200,10 @@ TensorPtr tensor_softmax(const TensorPtr& a_in) {
     if (a->requires_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {a};
-        node->backward_fn = [a, out, rows, cols](const TensorPtr& g) {
+        std::weak_ptr<Tensor> weak_out = out;
+        node->backward_fn = [a, weak_out, rows, cols](const TensorPtr& g) {
+            auto out = weak_out.lock();
+            if (!out) throw std::runtime_error("autograd output tensor expired before backward");
             a->ensure_grad();
             for (int64_t r = 0; r < rows; ++r) {
                 size_t off = static_cast<size_t>(r * cols);

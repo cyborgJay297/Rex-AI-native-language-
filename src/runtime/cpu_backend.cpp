@@ -113,7 +113,7 @@ uint64_t read_xcr0() {
 // via get_active_simd() -> detect_cpu_info(), whose static initialiser is the
 // very function running this probe. Doing so re-enters the initialiser and
 // deadlocks on the C++ static-init guard (v4.1.0 regression, fixed here).
-bool verify_kernel_tier(SimdKind tier) {
+[[maybe_unused]] bool verify_kernel_tier(SimdKind tier) {
     float a[16], b[16], out[16];
     for (int i = 0; i < 16; ++i) {
         a[i] = static_cast<float>(i);
