@@ -1,0 +1,28 @@
+REX
+
+REX is distributed under the Apache License, Version 2.0. See LICENSE.
+
+Third-party software
+
+OpenSSL
+The Windows installer may include OpenSSL runtime libraries for TLS and
+cryptographic functions. OpenSSL is licensed under the Apache License,
+Version 2.0. Its upstream project is at https://www.openssl.org/.
+When available in the build toolchain, its license text is included under
+licenses/openssl/.
+
+MinGW-w64 runtime libraries
+The Windows installer may include GCC runtime libraries, including libgcc,
+libstdc++, and winpthreads. Their upstream license texts are included under
+licenses/gcc/, licenses/libgcc/, licenses/libstdc++/, and
+licenses/libwinpthread/ when available in the build toolchain.
+
+UCI Iris dataset
+examples/iris_150.csv contains the Iris dataset from the UCI Machine Learning
+Repository: https://archive.ics.uci.edu/dataset/53/iris
+
+Citation: Fisher, R. A. (1936). "The use of multiple measurements in taxonomic
+problems." Annals of Eugenics, 7(2), 179-188.
+
+The dataset is licensed under Creative Commons Attribution 4.0 International
+(CC BY 4.0): https://creativecommons.org/licenses/by/4.0/

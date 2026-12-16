@@ -57,7 +57,7 @@ void print_usage() {
               << "  rex list                       List installed packages from rex.lock\n"
               << "  rex search <query>             Search configured package registry\n"
               << "  rex info <pkg>                 Show package metadata from registry\n"
-              << "  rex publish                    Package and sign current project for registry\n"
+              << "  rex publish                    Write a local SHA-256 digest for rex.toml\n"
               << "  rex version                    Show version, CPU SIMD, and GPU backend status\n"
               << "  rex help                       Show this help message\n";
 }

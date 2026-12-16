@@ -35,18 +35,38 @@ build-cmake/rex version
 build-cmake/rex check examples/v4_transformer_attention.rex
 build-cmake/rex run examples/v4_transformer_attention.rex
 build-cmake/rex vm examples/v4_bytecode_simd_concurrency.rex
-build-cmake/rex compile examples/v4_onnx_and_rexd.rex -o out.rexc
-build-cmake/rex build examples/v4_bytecode_simd_concurrency.rex -o my_app
+build-cmake/rex compile examples/v4_onnx_and_rexd.rex out.rexc
+build-cmake/rex build examples/v4_bytecode_simd_concurrency.rex my_app
 build-cmake/rex lint examples/v4_transformer_attention.rex
 build-cmake/rex run examples/train_xor.rex
+build-cmake/rex run examples/train_iris.rex
 ```
 
-The XOR example trains a small neural network and demonstrates saving, loading, and running inference with the trained model.
+The XOR example trains a small neural network and demonstrates saving, loading, and running inference with the trained model. The Iris example demonstrates CSV loading, train/test splitting, classification, and save/reload inference.
+
+## Machine-Learning Demonstration
+
+`examples/train_iris.rex` trains a 4→16→16→3 classifier on the 150-row [UCI Iris dataset](https://archive.ics.uci.edu/dataset/53/iris) (CC BY 4.0; Fisher, 1936). With seed 42, it uses 120 rows for training and 30 held-out rows for testing. One verified run scored 30/30 on that test split and 3/3 on the save/reload probes.
+
+This is evidence that REX's data, training, evaluation, and model-persistence path works on a small classification task—not a broad benchmark or proof of general language understanding. Results may vary if the split, seed, or training configuration changes.
 
 ## Documentation
+- `docs/getting_started.md` — install on Windows and run your first program
+- `docs/tutorials.md` — guided learning path through the examples
+- `docs/cheat_sheet.md` — syntax and CLI quick reference
 - `docs/language_spec.md`
 - `docs/onnx_compatibility.md`
 - `docs/testing_matrix.md`
 - `docs/migration_v2_to_v4.md`
 - `docs/architecture.md`
 - `docs/gpu_and_dependencies.md`
+- `NOTICE` — bundled third-party and dataset attribution notices
+
+## Windows Installer
+
+The Windows x64 installer will be named `REX-<version>-Windows-x64.exe` on the
+[GitHub Releases page](https://github.com/cyborgJay297/Rex-AI-native-language-/releases).
+New installers are built and attached automatically when a `v<version>` tag
+matching the CMake project version is published. Until the first installer
+release is available, follow
+[`docs/getting_started.md`](docs/getting_started.md) to build REX from source.

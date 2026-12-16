@@ -1,26 +1,39 @@
-# GPU Backends & Dependencies (REX v2.0.0)
+# GPU Backends & Dependencies (REX v4.1.0)
 
 ## Third-Party Dependencies
-- **OpenSSL 3 (`libssl`, `libcrypto`)**: Required for TLS/HTTPS networking (`src/runtime/net.cpp`) and SHA-256 hashing (`EVP_sha256`). Licensed under the **Apache License 2.0**.
-- **POSIX Threads (`-lpthread`)**: Standard system threading library.
+- **OpenSSL**: Required by CMake for TLS/HTTPS and SHA-256 support.
+- **Threads**: Required by CMake for runtime threading.
+- **Windows system libraries**: Winsock and the Win32 APIs are linked by the
+  Windows build.
+
+See [`getting_started.md`](getting_started.md) for Windows build prerequisites
+and commands.
 
 ## Building with Optional GPU Backends
-By default, `make` builds REX for CPU execution (`cpu:0` active, `cuda:0` and `vulkan:0` marked `UNAVAILABLE`).
+CPU is the default backend. Optional CUDA and Vulkan builds are disabled unless
+explicitly enabled during CMake configuration.
 
 ### NVIDIA CUDA
-Requires NVIDIA CUDA Toolkit (`nvcc` and `libcudart`):
+CUDA kernels are present and require the NVIDIA CUDA Toolkit (`nvcc`):
 ```bash
-make clean
-make CUDA=1
+cmake -S . -B build-cuda -DREX_ENABLE_CUDA=ON
+cmake --build build-cuda
 ```
 
 ### Vulkan Compute
-Requires Vulkan SDK headers and `libvulkan`:
+Requires the Vulkan SDK:
 ```bash
-make clean
-make VULKAN=1
+cmake -S . -B build-vulkan -DREX_ENABLE_VULKAN=ON
+cmake --build build-vulkan
 ```
 
-## Runtime Device Semantics
-- Check device availability from REX with `gpu_devices()`, `gpu_is_available("cuda")`, and `gpu_memory_info()`.
-- REX **never** silently falls back to CPU when you explicitly request `tensor_to_device(t, "cuda")` or `tensor_to_device(t, "vulkan")` on a host without that backend; it throws an explicit runtime error so device placement is always truthful.
+## Current capability boundaries
+
+- `rex version` reports what is available in the specific build and machine.
+- CUDA has optional kernels, but has not been enabled or runtime-tested in the
+  standard Windows build.
+- Vulkan can be enabled and detected, but its SPIR-V compute path is not active.
+- ROCm, SYCL, and OpenCL are capability-reporting backends only; do not assume
+  they execute tensor workloads.
+- A backend being detected does not by itself mean that its compute path is
+  ready. Treat the runtime status as authoritative.
