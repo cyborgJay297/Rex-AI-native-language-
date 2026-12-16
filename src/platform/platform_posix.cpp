@@ -394,19 +394,18 @@ std::filesystem::path home_directory() {
 }
 
 std::filesystem::path executable_path() {
-#if defined(__linux__)
     std::error_code ec;
-    auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (!ec && !p.empty()) return p;
+#if defined(__linux__)
+    auto executable = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !executable.empty()) return executable;
 #elif defined(__APPLE__)
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
     std::string buf(size, '\0');
     if (_NSGetExecutablePath(buf.data(), &size) == 0) return std::filesystem::path(buf.c_str());
 #endif
-    std::error_code ec;
-    auto p = std::filesystem::current_path(ec);
-    return ec ? std::filesystem::path{} : p;
+    auto current = std::filesystem::current_path(ec);
+    return ec ? std::filesystem::path{} : current;
 }
 
 std::filesystem::path temp_directory() {
