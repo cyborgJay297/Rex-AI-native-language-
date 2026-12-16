@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libssl-dev
+
+      - name: Build and test
+        run: |
+          cmake -S . -B build-cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREX_BUILD_TESTS=ON \
+            -DREX_BUILD_BENCHMARKS=OFF \
+            -DREX_WERROR=ON
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openssl
+
+      - name: Build and test
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build-cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREX_BUILD_TESTS=ON \
+            -DREX_BUILD_BENCHMARKS=OFF \
+            -DREX_WERROR=ON
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure
