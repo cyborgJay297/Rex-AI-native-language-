@@ -84,6 +84,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libssl-dev
 
+      - name: Add sanitizer-enabled C++ compiler wrapper
+        run: |
+          wrapper_dir="$RUNNER_TEMP/rex-sanitizer-bin"
+          mkdir -p "$wrapper_dir"
+          cat > "$wrapper_dir/g++" <<'EOF'
+          #!/usr/bin/env bash
+          exec /usr/bin/g++ -fsanitize=address,undefined -fno-omit-frame-pointer "$@"
+          EOF
+          chmod +x "$wrapper_dir/g++"
+          echo "$wrapper_dir" >> "$GITHUB_PATH"
+          echo "CXX=$wrapper_dir/g++" >> "$GITHUB_ENV"
+
       - name: Build with ASan and UBSan
         run: |
           cmake -S . -B build-cmake -G Ninja \

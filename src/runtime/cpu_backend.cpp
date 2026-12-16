@@ -119,12 +119,17 @@ bool verify_kernel_tier(SimdKind tier) {
         a[i] = static_cast<float>(i);
         b[i] = static_cast<float>(i % 3);
     }
+#if defined(__x86_64__) || defined(_M_X64)
     switch (tier) {
         case SimdKind::AVX512F: add_f32_avx512(a, b, out, 16); break;
         case SimdKind::AVX2: add_f32_avx2(a, b, out, 16); break;
         case SimdKind::SSE2: add_f32_sse2(a, b, out, 16); break;
         default: add_f32_generic(a, b, out, 16); break;
     }
+#else
+    (void)tier;
+    add_f32_generic(a, b, out, 16);
+#endif
     for (int i = 0; i < 16; ++i) {
         if (out[i] != a[i] + b[i]) return false;
     }
@@ -614,7 +619,9 @@ float simd_dot_f32(const float* a, const float* b, size_t n) {
 }
 
 void simd_matmul_f32(const float* a, const float* b, float* c, size_t M, size_t K, size_t N) {
+#if defined(__x86_64__) || defined(_M_X64)
     auto simd = get_active_simd();
+#endif
     auto row_fn = [&](size_t r_begin, size_t r_end) {
         for (size_t i = r_begin; i < r_end; ++i) {
             const float* a_row = a + i * K;
