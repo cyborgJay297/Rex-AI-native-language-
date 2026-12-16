@@ -1,3 +1,8 @@
+
+
+# UNFINISH PROJECT PLEASE USE IF  YOU WANT AND PUSH ISSUES IF YOU FOUND 
+
+
 # REX Programming Language (v4.0.0)
 
 **REX** (`.rex`) is an independent, AI-native programming language, optimizing bytecode compiler, stack VM, tensor engine, deep learning framework, and package ecosystem implemented in **C++20** with zero Python dependencies.
