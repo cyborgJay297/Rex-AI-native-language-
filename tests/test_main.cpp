@@ -215,14 +215,20 @@ void test_v01_execution_preserved() {
     auto cyclic_json = compile_and_run_source(
         "var value: map<str, any> = {\"self\": null}\n"
         "value[\"self\"] = value\n"
-        "print(json_stringify(value))\n");
-    check(!cyclic_json.ok && cyclic_json.diags_text.find("cyclic") != std::string::npos,
+        "try {\n"
+        "  print(json_stringify(value))\n"
+        "} catch err {\n"
+        "  print(err)\n"
+        "}\n"
+        "value[\"self\"] = null\n");
+    check(cyclic_json.ok && cyclic_json.stdout_text.find("cyclic") != std::string::npos,
           "runtime: json_stringify rejects cyclic maps without overflowing the stack");
 
     auto cyclic_display = compile_and_run_source(
         "var value: map<str, any> = {\"self\": null}\n"
         "value[\"self\"] = value\n"
-        "print(value)\n");
+        "print(value)\n"
+        "value[\"self\"] = null\n");
     check(cyclic_display.ok && cyclic_display.stdout_text.find("<cycle>") != std::string::npos,
           "runtime: cyclic map formatting terminates with a cycle marker");
 }
