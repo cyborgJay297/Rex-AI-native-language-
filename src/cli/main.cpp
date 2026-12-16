@@ -1,0 +1,636 @@
+#include "frontend/ast.hpp"
+#include "frontend/diagnostics.hpp"
+#include "frontend/lexer.hpp"
+#include "frontend/module.hpp"
+#include "frontend/parser.hpp"
+#include "frontend/sema.hpp"
+#include "pkg/pkg_manager.hpp"
+#include "platform/platform.hpp"
+#include "runtime/cpu_backend.hpp"
+#include "runtime/gpu.hpp"
+#include "runtime/interpreter.hpp"
+#include "runtime/json.hpp"
+#include "runtime/net.hpp"
+#include "runtime/tensor.hpp"
+#include "vm/bytecode.hpp"
+#include "vm/compiler.hpp"
+#include "vm/vm.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr const char* REX_VERSION = "4.1.0";
+
+void print_usage() {
+    std::cout << "REX AI-Native Programming Language & Computing Ecosystem (v" << REX_VERSION << ")\n\n"
+              << "Usage:\n"
+              << "  rex run <file.rex>             Compile, type-check, and execute a REX program\n"
+              << "  rex vm <file.rex|file.rexc>    Execute on the Bytecode Virtual Machine\n"
+              << "  rex compile <file.rex> [out]   Compile & validate optimized .rexc bytecode\n"
+              << "  rex build <file.rex> [out]     Build a standalone native executable\n"
+              << "  rex debug <file.rex>           Launch interactive step-debugger on Bytecode VM\n"
+              << "  rex check <file.rex>           Check syntax, imports, and types without running\n"
+              << "  rex lint <file.rex>            Run static lint & style diagnostics\n"
+              << "  rex ast <file.rex>             Print the parsed Abstract Syntax Tree\n"
+              << "  rex profile <file.rex>         Run with function timing and tensor memory profiling\n"
+              << "  rex fmt <file.rex>             Format a REX source file in-place\n"
+              << "  rex doc <file.rex>             Generate Markdown API documentation from a .rex file\n"
+              << "  rex lsp                        Start JSON-RPC 2.0 Language Server over stdio\n"
+              << "  rex new <project-name>         Create a new REX project scaffold\n"
+              << "  rex init [name]                Initialize rex.toml in the current directory\n"
+              << "  rex add <pkg> [constraint]     Add and install a package dependency\n"
+              << "  rex remove <pkg>               Remove a package dependency\n"
+              << "  rex install                    Install dependencies from rex.toml / rex.lock\n"
+              << "  rex update                     Update dependencies to latest matching versions\n"
+              << "  rex list                       List installed packages from rex.lock\n"
+              << "  rex search <query>             Search configured package registry\n"
+              << "  rex info <pkg>                 Show package metadata from registry\n"
+              << "  rex publish                    Package and sign current project for registry\n"
+              << "  rex version                    Show version, CPU SIMD, and GPU backend status\n"
+              << "  rex help                       Show this help message\n";
+}
+
+int cmd_version() {
+    const auto& cpu = rex::detect_cpu_info();
+    std::cout << "rex " << REX_VERSION << "\n"
+              << "frontend: lexer, parser, module loader, static type & mutability checker\n"
+              << "execution: tree-walk interpreter, optimizing bytecode compiler (.rexc), stack VM, interactive debugger, native build\n"
+              << "cpu: " << cpu.arch << " (" << cpu.model_name << ", " << cpu.logical_cores
+              << " cores, active_simd=" << rex::simd_kind_name(rex::get_active_simd()) << ")\n"
+              << "backends:\n";
+    for (const auto& d : rex::GpuRuntime::instance().discover_devices()) {
+        std::cout << "  - " << rex::backend_name(d.backend) << ":" << d.device_id
+                  << " (" << d.name << ") [" << (d.compute_ready ? "COMPUTE_READY" : "UNAVAILABLE")
+                  << ": " << d.driver_or_status << "]\n";
+    }
+    return 0;
+}
+
+int cmd_new(const std::string& name) {
+    fs::path root(name);
+    if (fs::exists(root)) {
+        std::cerr << "error: directory '" << name << "' already exists\n";
+        return 1;
+    }
+    fs::create_directories(root / "src");
+    {
+        std::ofstream manifest(root / "rex.toml");
+        manifest << "[package]\n"
+                 << "name = \"" << name << "\"\n"
+                 << "version = \"0.1.0\"\n\n"
+                 << "[dependencies]\n";
+    }
+    {
+        std::ofstream main_syn(root / "src" / "main.rex");
+        main_syn << "-- " << name << " entry point\n\n"
+                 << "fn greet(target: str) -> str {\n"
+                 << "    return \"Hello from REX, \" + target + \"!\"\n"
+                 << "}\n\n"
+                 << "print(\"AI Engineer\" |> greet)\n";
+    }
+    std::cout << "Created REX project '" << name << "' at ./" << name << "\n";
+    return 0;
+}
+
+int compile_frontend(const std::string& path,
+                     rex::DiagnosticEngine& diags,
+                     rex::ModuleGraph& out_graph,
+                     bool run_sema) {
+    if (!fs::exists(path)) {
+        std::cerr << "error: could not open file '" << path << "'\n";
+        return 1;
+    }
+    rex::ModuleLoader loader(diags);
+    out_graph = loader.load_file(path);
+
+    if (diags.has_errors()) {
+        std::cerr << diags.format_all();
+        return 1;
+    }
+
+    if (run_sema) {
+        rex::SemanticAnalyzer sema(diags);
+        sema.analyze_graph(out_graph);
+        if (diags.has_errors()) {
+            std::cerr << diags.format_all();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int cmd_fmt(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        std::cerr << "error: could not open file '" << path << "'\n";
+        return 1;
+    }
+    std::vector<std::string> lines;
+    std::string line;
+    int indent = 0;
+    while (std::getline(in, line)) {
+        size_t a = line.find_first_not_of(" \t\r");
+        if (a == std::string::npos) {
+            if (lines.empty() || !lines.back().empty()) lines.push_back("");
+            continue;
+        }
+        size_t b = line.find_last_not_of(" \t\r");
+        std::string trimmed = line.substr(a, b - a + 1);
+        if (!trimmed.empty() && trimmed.front() == '}') {
+            indent = std::max(0, indent - 1);
+        }
+        lines.push_back(std::string(static_cast<size_t>(indent * 2), ' ') + trimmed);
+        if (!trimmed.empty() && trimmed.back() == '{') {
+            ++indent;
+        }
+    }
+    in.close();
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& l : lines) out << l << "\n";
+    std::cout << "Formatted " << path << "\n";
+    return 0;
+}
+
+int cmd_doc(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        std::cerr << "error: could not open file '" << path << "'\n";
+        return 1;
+    }
+    std::cout << "# API Documentation: `" << path << "`\n\n";
+    std::vector<std::string> doc_comments;
+    std::string line;
+    while (std::getline(in, line)) {
+        size_t a = line.find_first_not_of(" \t\r");
+        if (a == std::string::npos) {
+            doc_comments.clear();
+            continue;
+        }
+        std::string tr = line.substr(a);
+        if (tr.rfind("--", 0) == 0) {
+            std::string c = tr.substr(2);
+            size_t ca = c.find_first_not_of(" \t");
+            doc_comments.push_back(ca == std::string::npos ? "" : c.substr(ca));
+            continue;
+        }
+        if (tr.rfind("fn ", 0) == 0 || tr.rfind("struct ", 0) == 0 ||
+            tr.rfind("enum ", 0) == 0 || tr.rfind("model ", 0) == 0 ||
+            tr.rfind("dataset ", 0) == 0) {
+            auto brace = tr.find('{');
+            std::string sig = (brace == std::string::npos) ? tr : tr.substr(0, brace);
+            while (!sig.empty() && sig.back() == ' ') sig.pop_back();
+            std::cout << "## `" << sig << "`\n\n";
+            if (!doc_comments.empty()) {
+                for (const auto& dc : doc_comments) std::cout << dc << "\n";
+                std::cout << "\n";
+            }
+        }
+        doc_comments.clear();
+    }
+    return 0;
+}
+
+int cmd_lint(const std::string& path) {
+    rex::DiagnosticEngine diags;
+    rex::ModuleGraph graph;
+    if (compile_frontend(path, diags, graph, true) != 0) return 1;
+
+    std::ifstream in(path);
+    std::string line;
+    int line_no = 0;
+    int warnings = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        if (line.size() > 120) {
+            std::cout << "warning[L001]: line " << line_no << " exceeds 120 characters (" << line.size() << ")\n";
+            ++warnings;
+        }
+        if (!line.empty() && (line.back() == ' ' || line.back() == '\t')) {
+            std::cout << "warning[L002]: trailing whitespace at line " << line_no << "\n";
+            ++warnings;
+        }
+    }
+    std::cout << "Lint finished for " << path << ": 0 errors, " << warnings << " warning(s)\n";
+    return 0;
+}
+
+int cmd_publish() {
+    if (!fs::exists("rex.toml")) {
+        std::cerr << "error: no rex.toml found in current directory\n";
+        return 1;
+    }
+    std::ifstream mf("rex.toml");
+    std::string content((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+    std::string sha = rex::sha256_string(content);
+    fs::create_directories("dist");
+    std::string manifest_sig = "dist/package.sha256";
+    std::ofstream out(manifest_sig);
+    out << sha << "  rex.toml\n";
+    std::cout << "Packaged manifest digest: " << sha << " (saved to " << manifest_sig << ")\n"
+              << "Note: configure REX_REGISTRY_URL to upload to a live remote registry.\n";
+    return 0;
+}
+
+int cmd_lsp() {
+    // Minimal JSON-RPC 2.0 Language Server over stdin/stdout (Content-Length framing)
+    auto send_lsp = [](const rex::JsonValue& msg) {
+        std::string body = msg.stringify();
+        std::cout << "Content-Length: " << body.size() << "\r\n\r\n" << body << std::flush;
+    };
+
+    std::string header;
+    while (std::getline(std::cin, header)) {
+        if (!header.empty() && header.back() == '\r') header.pop_back();
+        if (header.rfind("Content-Length:", 0) != 0) continue;
+        size_t len = std::stoull(header.substr(15));
+        std::string blank;
+        std::getline(std::cin, blank);
+        std::string body(len, '\0');
+        std::cin.read(body.data(), static_cast<std::streamsize>(len));
+        if (!std::cin) break;
+
+        rex::JsonValue req = rex::JsonValue::parse(body);
+        if (!req.is_object()) continue;
+        const auto& obj = std::get<rex::JsonObject>(req.data);
+        std::string method = (obj.count("method") && obj.at("method").is_string()) ? std::get<std::string>(obj.at("method").data) : "";
+
+        if (method == "initialize") {
+            rex::JsonObject caps;
+            caps["textDocumentSync"] = rex::JsonValue(int64_t(1));
+            rex::JsonObject res;
+            res["capabilities"] = rex::JsonValue(caps);
+            rex::JsonObject resp;
+            resp["jsonrpc"] = rex::JsonValue(std::string("2.0"));
+            if (obj.count("id")) resp["id"] = obj.at("id");
+            resp["result"] = rex::JsonValue(res);
+            send_lsp(rex::JsonValue(resp));
+        } else if (method == "shutdown") {
+            rex::JsonObject resp;
+            resp["jsonrpc"] = rex::JsonValue(std::string("2.0"));
+            if (obj.count("id")) resp["id"] = obj.at("id");
+            resp["result"] = rex::JsonValue(nullptr);
+            send_lsp(rex::JsonValue(resp));
+        } else if (method == "exit") {
+            break;
+        }
+    }
+    return 0;
+}
+
+int cmd_build_native(const std::string& path, const std::string& out_bin) {
+    rex::DiagnosticEngine diags;
+    rex::ModuleGraph graph;
+    if (compile_frontend(path, diags, graph, true) != 0) return 1;
+
+    rex::BytecodeCompiler bc_comp;
+    rex::BytecodeProgram prog = bc_comp.compile_graph(graph);
+    std::string verr;
+    if (!rex::validate_bytecode(prog, verr)) {
+        std::cerr << "bytecode error: " << verr << "\n";
+        return 1;
+    }
+
+    fs::path tmp_rexc = fs::temp_directory_path() / "rex_build_prog.rexc";
+    fs::path tmp_cpp = fs::temp_directory_path() / "rex_build_stub.cpp";
+    rex::save_rexc(prog, tmp_rexc.string());
+
+    std::ifstream rf(tmp_rexc, std::ios::binary);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+    rf.close();
+
+    {
+        std::ofstream stub(tmp_cpp);
+        stub << "#include \"vm/bytecode.hpp\"\n"
+             << "#include \"vm/vm.hpp\"\n"
+             << "#include <filesystem>\n"
+             << "#include <fstream>\n"
+             << "#include <iostream>\n"
+             << "static const unsigned char REX_EMBED_BYTES[] = {";
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            if (i > 0) stub << ",";
+            stub << static_cast<unsigned int>(bytes[i]);
+        }
+        stub << "};\n"
+             << "int main() {\n"
+             << "  auto p = std::filesystem::temp_directory_path() / \"rex_embedded_run.rexc\";\n"
+             << "  { std::ofstream f(p, std::ios::binary); f.write(reinterpret_cast<const char*>(REX_EMBED_BYTES), sizeof(REX_EMBED_BYTES)); }\n"
+             << "  auto prog = rex::load_rexc(p.string());\n"
+             << "  std::filesystem::remove(p);\n"
+             << "  rex::BytecodeVM vm(std::cout);\n"
+             << "  vm.execute(prog);\n"
+             << "  return 0;\n"
+             << "}\n";
+    }
+
+    // ---------------------------------------------------------------------
+    // SECURITY (REX-v4.1.0 P1.1)
+    //
+    // v4.0.0 built a single string and handed it to std::system():
+    //
+    //   "g++ ... \"<tmp_cpp>\" build/frontend/*.o ... -o \"<out_bin>\" -lssl ..."
+    //
+    // Every interpolated value was attacker-controlled. `out_bin` came straight
+    // from argv and, although quoted, was interpolated into a *shell* command
+    // line, so a path containing a quote or $(...) escaped the quotes and ran
+    // arbitrary commands. The objs glob was also resolved by the shell.
+    //
+    // The compiler is now invoked with an explicit argv vector through the
+    // platform layer, which never involves a shell. Object files are expanded
+    // here and passed as separate literal arguments.
+    // ---------------------------------------------------------------------
+    std::vector<std::string> argv = rex::platform::executable_candidates("g++");
+    argv = {argv.front()};
+    argv.insert(argv.end(), {"-std=c++20", "-O2", "-Isrc", tmp_cpp.string()});
+
+    // Expand the object-file groups ourselves instead of relying on the shell.
+    // If the build tree is absent we fail with an actionable message rather than
+    // letting the linker emit a wall of undefined references.
+    size_t objs_added = 0;
+    for (const char* group : {"frontend", "platform", "runtime", "vm", "pkg"}) {
+        fs::path dir = fs::path("build") / group;
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec)) continue;
+        std::vector<std::string> found;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".o") {
+                found.push_back(entry.path().string());
+            }
+        }
+        std::sort(found.begin(), found.end());
+        for (const auto& f : found) { argv.push_back(f); ++objs_added; }
+    }
+
+    argv.insert(argv.end(), {"-o", out_bin, "-lssl", "-lcrypto"});
+    if (rex::platform::os_info().kind == rex::platform::OsKind::Windows) {
+        argv.insert(argv.end(), {"-lws2_32", "-lshell32", "-ladvapi32", "-static-libgcc", "-static-libstdc++"});
+    } else {
+        argv.insert(argv.end(), {"-lpthread", "-ldl"});
+    }
+
+    rex::platform::ProcessResult rc;
+    if (objs_added == 0) {
+        rc.error = "no object files found under build/{frontend,platform,runtime,vm,pkg}";
+    } else {
+        rc = rex::platform::run_process(argv);
+    }
+
+    fs::remove(tmp_rexc);
+    fs::remove(tmp_cpp);
+    if (!rc.started || !rc.exited || rc.exit_code != 0) {
+        std::cerr << "error: native build failed";
+        if (!rc.error.empty()) std::cerr << ": " << rc.error;
+        std::cerr << "\n";
+        if (objs_added == 0) {
+            std::cerr << "  hint: build the runtime objects first (cmake --build build-cmake), "
+                         "or use 'rex compile' to produce a .rexc\n";
+        }
+        return 1;
+    }
+    std::cout << "Built standalone native executable: " << out_bin << "\n";
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage();
+        return 1;
+    }
+
+    std::string cmd = argv[1];
+    if (cmd == "help" || cmd == "--help" || cmd == "-h") {
+        print_usage();
+        return 0;
+    }
+    if (cmd == "version" || cmd == "--version" || cmd == "-v") {
+        return cmd_version();
+    }
+    if (cmd == "lsp") {
+        return cmd_lsp();
+    }
+    if (cmd == "publish") {
+        return cmd_publish();
+    }
+    if (cmd == "new") {
+        if (argc < 3) {
+            std::cerr << "error: 'rex new' requires a project name\n";
+            return 1;
+        }
+        return cmd_new(argv[2]);
+    }
+    if (cmd == "fmt") {
+        if (argc < 3) { std::cerr << "error: 'rex fmt' requires a file path\n"; return 1; }
+        return cmd_fmt(argv[2]);
+    }
+    if (cmd == "doc") {
+        if (argc < 3) { std::cerr << "error: 'rex doc' requires a file path\n"; return 1; }
+        return cmd_doc(argv[2]);
+    }
+    if (cmd == "lint") {
+        if (argc < 3) { std::cerr << "error: 'rex lint' requires a file path\n"; return 1; }
+        return cmd_lint(argv[2]);
+    }
+
+    // Package manager subcommands
+    try {
+        if (cmd == "init") {
+            rex::PackageManager pm(".");
+            return pm.cmd_init(argc >= 3 ? argv[2] : "");
+        }
+        if (cmd == "add") {
+            if (argc < 3) { std::cerr << "error: 'rex add' requires a package name\n"; return 1; }
+            rex::PackageManager pm(".");
+            return pm.cmd_add(argv[2], argc >= 4 ? argv[3] : "");
+        }
+        if (cmd == "remove") {
+            if (argc < 3) { std::cerr << "error: 'rex remove' requires a package name\n"; return 1; }
+            rex::PackageManager pm(".");
+            return pm.cmd_remove(argv[2]);
+        }
+        if (cmd == "install") {
+            rex::PackageManager pm(".");
+            return pm.cmd_install();
+        }
+        if (cmd == "update") {
+            rex::PackageManager pm(".");
+            return pm.cmd_update();
+        }
+        if (cmd == "list") {
+            rex::PackageManager pm(".");
+            return pm.cmd_list();
+        }
+        if (cmd == "search") {
+            if (argc < 3) { std::cerr << "error: 'rex search' requires a query\n"; return 1; }
+            rex::PackageManager pm(".");
+            return pm.cmd_search(argv[2]);
+        }
+        if (cmd == "info") {
+            if (argc < 3) { std::cerr << "error: 'rex info' requires a package name\n"; return 1; }
+            rex::PackageManager pm(".");
+            return pm.cmd_info(argv[2]);
+        }
+    } catch (const std::exception& ex) {
+        std::cerr << "package error: " << ex.what() << "\n";
+        return 1;
+    }
+
+    if (cmd == "compile") {
+        if (argc < 3) { std::cerr << "error: 'rex compile' requires a <.rex> file path\n"; return 1; }
+        std::string path = argv[2];
+        std::string out_path = (argc >= 5 && std::string(argv[3]) == "-o") ? argv[4] : ((argc >= 4) ? argv[3] : (path + "c"));
+        rex::DiagnosticEngine diags;
+        rex::ModuleGraph graph;
+        if (compile_frontend(path, diags, graph, true) != 0) return 1;
+        rex::BytecodeCompiler bc_comp;
+        rex::BytecodeProgram prog = bc_comp.compile_graph(graph);
+        rex::save_rexc(prog, out_path);
+        std::cout << "Compiled " << path << " -> " << out_path
+                  << " (" << prog.code.size() << " ops, folded_constants=" << prog.folded_constants
+                  << ", eliminated_dead_ops=" << prog.eliminated_dead_ops << ")\n";
+        return 0;
+    }
+
+    if (cmd == "build") {
+        if (argc < 3) { std::cerr << "error: 'rex build' requires a <.rex> file path\n"; return 1; }
+        std::string path = argv[2];
+        std::string out_bin = (argc >= 5 && std::string(argv[3]) == "-o") ? argv[4] : ((argc >= 4) ? argv[3] : fs::path(path).stem().string());
+        return cmd_build_native(path, out_bin);
+    }
+
+    if (cmd == "vm" || cmd == "debug") {
+        if (argc < 3) { std::cerr << "error: 'rex " << cmd << "' requires a file path\n"; return 1; }
+        std::string path = argv[2];
+        // REX-v4.1.0 P1.3: error boundary. v4.0.0 let BytecodeCompiler and
+        // BytecodeVM exceptions escape main(), so any unsupported statement or
+        // runtime fault produced `terminate called after throwing ...` and an
+        // abort (0xC0000409) with no file/line information. The same failures on
+        // the interpreter path were reported cleanly.
+        try {
+            rex::BytecodeProgram prog;
+            if (fs::path(path).extension() == ".rexc") {
+                prog = rex::load_rexc(path);
+            } else {
+                rex::DiagnosticEngine diags;
+                rex::ModuleGraph graph;
+                if (compile_frontend(path, diags, graph, true) != 0) return 1;
+                rex::BytecodeCompiler bc_comp;
+                prog = bc_comp.compile_graph(graph);
+            }
+            std::string verr;
+            if (!rex::validate_bytecode(prog, verr)) {
+                std::cerr << "error: invalid bytecode: " << verr << "\n";
+                return 1;
+            }
+            rex::BytecodeVM vm(std::cout);
+            if (cmd == "debug") vm.execute_debug(prog, std::cin, std::cout);
+            else vm.execute(prog);
+            return 0;
+        } catch (const rex::RuntimeError& e) {
+            std::cerr << "runtime error";
+            if (!e.span.file.empty()) {
+                std::cerr << " (" << e.span.file << ":" << e.span.line << ":" << e.span.column << ")";
+            }
+            std::cerr << ": " << e.what() << "\n";
+            return 1;
+        } catch (const std::exception& e) {
+            std::cerr << "error: " << e.what() << "\n";
+            return 1;
+        }
+    }
+
+    if (cmd == "check" || cmd == "ast" || cmd == "run" || cmd == "profile") {
+        if (argc < 3) {
+            std::cerr << "error: 'rex " << cmd << "' requires a <.rex> file path\n";
+            return 1;
+        }
+        std::string path = argv[2];
+        rex::DiagnosticEngine diags;
+        rex::ModuleGraph graph;
+        if (compile_frontend(path, diags, graph, cmd != "ast") != 0) {
+            return 1;
+        }
+        if (cmd == "ast") {
+            if (graph.entry) std::cout << rex::dump_ast(graph.entry->program);
+            return 0;
+        }
+        if (cmd == "check") {
+            std::cout << "OK: " << path << " (" << graph.topo_order.size() << " module(s), "
+                      << (graph.entry ? graph.entry->program.statements.size() : 0)
+                      << " top-level statements)\n";
+            return 0;
+        }
+        try {
+            rex::rex_reset_peak_tensor_bytes();
+            rex::Interpreter interp(std::cout);
+            // REX-v4.1.0 P1.4: allow the recursion guard to be tuned per run.
+            // Syntax: rex run app.rex --max-depth=5000  (or --max-depth 5000)
+            for (int a = 3; a < argc; ++a) {
+                std::string arg = argv[a];
+                std::string val;
+                if (arg.rfind("--max-depth=", 0) == 0) {
+                    val = arg.substr(std::string("--max-depth=").size());
+                } else if (arg == "--max-depth" && a + 1 < argc) {
+                    val = argv[++a];
+                }
+                if (val.empty()) continue;
+                try {
+                    long long d = std::stoll(val);
+                    if (d < 0) throw std::invalid_argument("negative");
+                    interp.set_max_call_depth(static_cast<uint32_t>(d));
+                } catch (const std::exception&) {
+                    std::cerr << "error: --max-depth expects a non-negative integer, got '" << val << "'\n";
+                    return 2;
+                }
+            }
+            if (cmd == "profile") interp.set_profiling(true);
+            auto t_start = std::chrono::steady_clock::now();
+            interp.execute_graph(graph);
+            auto t_end = std::chrono::steady_clock::now();
+            if (cmd == "profile") {
+                double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+                std::cout << "\n--- REX Profiler Summary ---\n";
+                std::cout << "Total wall time: " << std::fixed << std::setprecision(3) << total_ms << " ms\n";
+                std::cout << "Peak tensor memory: " << rex::rex_peak_tensor_bytes() << " bytes\n";
+                std::cout << "Live tensor memory at exit: " << rex::rex_live_tensor_bytes() << " bytes\n";
+                std::vector<std::pair<std::string, rex::Interpreter::ProfileEntry>> rows(
+                    interp.profile_data().begin(), interp.profile_data().end());
+                std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+                    return a.second.total_ms > b.second.total_ms;
+                });
+                for (const auto& [fn, pe] : rows) {
+                    std::cout << "  " << std::left << std::setw(24) << fn
+                              << " calls=" << std::setw(6) << pe.calls
+                              << " total=" << std::fixed << std::setprecision(3) << pe.total_ms << " ms\n";
+                }
+            }
+            return 0;
+        } catch (const rex::RuntimeError& ex) {
+            std::cerr << "runtime error";
+            if (!ex.span.file.empty()) {
+                std::cerr << " (" << ex.span.file << ":" << ex.span.line << ":" << ex.span.column << ")";
+            }
+            std::cerr << ": " << ex.what() << "\n";
+            return 1;
+        } catch (const std::exception& ex) {
+            std::cerr << "runtime error: " << ex.what() << "\n";
+            return 1;
+        }
+    }
+
+    std::cerr << "error: unknown command '" << cmd << "'\n";
+    print_usage();
+    return 1;
+}

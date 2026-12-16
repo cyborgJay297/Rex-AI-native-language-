@@ -1,0 +1,700 @@
+#include <chrono>
+#include "runtime/interpreter.hpp"
+
+#include "runtime/builtins.hpp"
+#include "runtime/dataset.hpp"
+#include "runtime/nn.hpp"
+#include "runtime/tensor.hpp"
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+
+namespace rex {
+
+namespace {
+
+struct ReturnSignal {
+    Value value;
+};
+
+struct BreakSignal {};
+struct ContinueSignal {};
+
+struct UserThrowSignal {
+    std::string message;
+    SourceSpan span;
+};
+
+bool values_equal(const Value& l, const Value& r) {
+    if (l.is_int() && r.is_int()) return std::get<int64_t>(l.data) == std::get<int64_t>(r.data);
+    if (l.is_number() && r.is_number()) return l.as_double() == r.as_double();
+    if (l.is_bool() && r.is_bool()) return std::get<bool>(l.data) == std::get<bool>(r.data);
+    if (l.is_string() && r.is_string()) return std::get<std::string>(l.data) == std::get<std::string>(r.data);
+    if (l.is_null() && r.is_null()) return true;
+    if (l.is_enum() && r.is_enum()) {
+        const auto& le = std::get<EnumValue>(l.data);
+        const auto& re = std::get<EnumValue>(r.data);
+        return le.enum_name == re.enum_name && le.variant_name == re.variant_name;
+    }
+    return false;
+}
+
+} // namespace
+
+void Environment::define(const std::string& name, Value val, bool is_mutable) {
+    bindings_[name] = Binding{std::move(val), is_mutable};
+}
+
+Value Environment::get(const std::string& name, const SourceSpan& span) const {
+    auto it = bindings_.find(name);
+    if (it != bindings_.end()) return it->second.value;
+    if (parent_) return parent_->get(name, span);
+    throw RuntimeError("Undefined identifier '" + name + "'", span);
+}
+
+void Environment::assign(const std::string& name, Value val, const SourceSpan& span) {
+    auto it = bindings_.find(name);
+    if (it != bindings_.end()) {
+        if (!it->second.is_mutable) {
+            throw RuntimeError("Cannot reassign immutable binding '" + name + "' (declared with 'let'; use 'var' for mutable bindings)", span);
+        }
+        it->second.value = std::move(val);
+        return;
+    }
+    if (parent_) {
+        parent_->assign(name, std::move(val), span);
+        return;
+    }
+    throw RuntimeError("Undefined variable '" + name + "'", span);
+}
+
+Interpreter::Interpreter(std::ostream& out)
+    : out_(out), globals_(std::make_shared<Environment>()) {
+    register_builtins();
+}
+
+void Interpreter::register_builtins() {
+    register_all_builtins(globals_);
+}
+
+void Interpreter::execute(const Program& program) {
+    for (const auto& stmt : program.statements) {
+        exec_stmt(stmt.get(), globals_);
+    }
+}
+
+void Interpreter::execute_graph(const ModuleGraph& graph) {
+    std::unordered_map<const ModuleUnit*, std::shared_ptr<Environment>> module_envs;
+    std::unordered_map<const ModuleUnit*, std::vector<std::string>> module_own_names;
+
+    for (const ModuleUnit* unit : graph.topo_order) {
+        auto mod_env = std::make_shared<Environment>(globals_);
+
+        // Bind direct imports from their respective isolated module environments
+        for (const auto& stmt : unit->program.statements) {
+            if (auto* imp = dynamic_cast<const ImportStmt*>(stmt.get())) {
+                auto target_it = graph.import_targets.find(imp);
+                if (target_it != graph.import_targets.end()) {
+                    const ModuleUnit* dep = target_it->second;
+                    auto dep_env_it = module_envs.find(dep);
+                    if (dep_env_it != module_envs.end()) {
+                        const auto& dep_bindings = dep_env_it->second->bindings();
+                        if (imp->alias) {
+                            auto ns = std::make_shared<ModuleNamespace>();
+                            ns->name = *imp->alias;
+                            for (const auto& exp_name : module_own_names[dep]) {
+                                auto b_it = dep_bindings.find(exp_name);
+                                if (b_it != dep_bindings.end()) {
+                                    ns->exports[exp_name] = b_it->second.value;
+                                }
+                            }
+                            mod_env->define(*imp->alias, Value(ns), false);
+                        } else {
+                            for (const auto& exp_name : module_own_names[dep]) {
+                                auto b_it = dep_bindings.find(exp_name);
+                                if (b_it != dep_bindings.end()) {
+                                    mod_env->define(exp_name, b_it->second.value, b_it->second.is_mutable);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Execute this module's statements in its own isolated environment
+        auto& own_names = module_own_names[unit];
+        for (const auto& stmt : unit->program.statements) {
+            if (dynamic_cast<const ImportStmt*>(stmt.get())) continue;
+            if (auto* s = dynamic_cast<const LetStmt*>(stmt.get())) own_names.push_back(s->name);
+            else if (auto* s = dynamic_cast<const VarStmt*>(stmt.get())) own_names.push_back(s->name);
+            else if (auto* s = dynamic_cast<const FnDecl*>(stmt.get())) own_names.push_back(s->name);
+            else if (auto* s = dynamic_cast<const EnumDecl*>(stmt.get())) own_names.push_back(s->name);
+            else if (auto* s = dynamic_cast<const ModelDecl*>(stmt.get())) own_names.push_back(s->name);
+            else if (auto* s = dynamic_cast<const DatasetDecl*>(stmt.get())) own_names.push_back(s->name);
+            exec_stmt(stmt.get(), mod_env);
+        }
+
+        module_envs[unit] = std::move(mod_env);
+    }
+}
+
+void Interpreter::exec_block(const BlockStmt* block, std::shared_ptr<Environment> env) {
+    auto local = std::make_shared<Environment>(env);
+    for (const auto& stmt : block->statements) {
+        exec_stmt(stmt.get(), local);
+    }
+}
+
+void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) {
+    if (auto* s = dynamic_cast<const LetStmt*>(stmt)) {
+        Value v = eval_expr(s->initializer.get(), env);
+        env->define(s->name, std::move(v), false);
+    } else if (auto* s = dynamic_cast<const VarStmt*>(stmt)) {
+        Value v = eval_expr(s->initializer.get(), env);
+        env->define(s->name, std::move(v), true);
+    } else if (auto* s = dynamic_cast<const AssignStmt*>(stmt)) {
+        Value v = eval_expr(s->value.get(), env);
+        env->assign(s->name, std::move(v), s->span);
+    } else if (auto* s = dynamic_cast<const IndexAssignStmt*>(stmt)) {
+        Value target = eval_expr(s->target.get(), env);
+        Value idx = eval_expr(s->index.get(), env);
+        Value val = eval_expr(s->value.get(), env);
+        if (target.is_array() && idx.is_int()) {
+            auto& vec = *std::get<ArrayPtr>(target.data);
+            int64_t i = idx.as_int();
+            if (i < 0 || static_cast<size_t>(i) >= vec.size()) {
+                throw RuntimeError("Array index out of bounds", s->span);
+            }
+            vec[static_cast<size_t>(i)] = std::move(val);
+        } else {
+            throw RuntimeError("Index assignment requires an array and integer index", s->span);
+        }
+    } else if (auto* s = dynamic_cast<const MemberAssignStmt*>(stmt)) {
+        Value target = eval_expr(s->target.get(), env);
+        Value val = eval_expr(s->value.get(), env);
+        if (!target.is_struct()) {
+            throw RuntimeError("Field assignment requires a struct instance", s->span);
+        }
+        auto st = std::get<StructPtr>(target.data);
+        auto it = st->fields.find(s->member);
+        if (it == st->fields.end()) {
+            throw RuntimeError("Struct '" + st->type_name + "' has no field '" + s->member + "'", s->span);
+        }
+        it->second = std::move(val);
+    } else if (auto* s = dynamic_cast<const BlockStmt*>(stmt)) {
+        exec_block(s, env);
+    } else if (auto* s = dynamic_cast<const IfStmt*>(stmt)) {
+        if (eval_expr(s->condition.get(), env).is_truthy()) {
+            exec_block(s->then_branch.get(), env);
+        } else if (s->else_branch) {
+            exec_stmt(s->else_branch.get(), env);
+        }
+    } else if (auto* s = dynamic_cast<const WhileStmt*>(stmt)) {
+        while (eval_expr(s->condition.get(), env).is_truthy()) {
+            try {
+                exec_block(s->body.get(), env);
+            } catch (const ContinueSignal&) {
+                continue;
+            } catch (const BreakSignal&) {
+                break;
+            }
+        }
+    } else if (auto* s = dynamic_cast<const ForStmt*>(stmt)) {
+        Value iterable = eval_expr(s->iterable.get(), env);
+        if (!iterable.is_array()) {
+            throw RuntimeError("'for ... in' requires an array iterable", s->span);
+        }
+        const auto& items = *std::get<ArrayPtr>(iterable.data);
+        for (const auto& item : items) {
+            auto loop_env = std::make_shared<Environment>(env);
+            loop_env->define(s->var_name, item, false);
+            try {
+                for (const auto& body_stmt : s->body->statements) {
+                    exec_stmt(body_stmt.get(), loop_env);
+                }
+            } catch (const ContinueSignal&) {
+                continue;
+            } catch (const BreakSignal&) {
+                break;
+            }
+        }
+    } else if (dynamic_cast<const BreakStmt*>(stmt)) {
+        throw BreakSignal{};
+    } else if (dynamic_cast<const ContinueStmt*>(stmt)) {
+        throw ContinueSignal{};
+    } else if (auto* s = dynamic_cast<const MatchStmt*>(stmt)) {
+        Value subj = eval_expr(s->subject.get(), env);
+        for (const auto& arm : s->arms) {
+            if (arm.is_wildcard) {
+                exec_block(arm.body.get(), env);
+                break;
+            }
+            Value pat = eval_expr(arm.pattern.get(), env);
+            if (values_equal(subj, pat)) {
+                exec_block(arm.body.get(), env);
+                break;
+            }
+        }
+    } else if (auto* s = dynamic_cast<const TryCatchStmt*>(stmt)) {
+        try {
+            exec_block(s->try_block.get(), env);
+        } catch (const UserThrowSignal& u) {
+            auto catch_env = std::make_shared<Environment>(env);
+            catch_env->define(s->err_var, Value(u.message), false);
+            for (const auto& cs : s->catch_block->statements) {
+                exec_stmt(cs.get(), catch_env);
+            }
+        } catch (const RuntimeError& err) {
+            auto catch_env = std::make_shared<Environment>(env);
+            catch_env->define(s->err_var, Value(std::string(err.what())), false);
+            for (const auto& cs : s->catch_block->statements) {
+                exec_stmt(cs.get(), catch_env);
+            }
+        }
+    } else if (auto* s = dynamic_cast<const ThrowStmt*>(stmt)) {
+        Value v = eval_expr(s->value.get(), env);
+        throw UserThrowSignal{v.to_string(), s->span};
+    } else if (auto* s = dynamic_cast<const ReturnStmt*>(stmt)) {
+        Value v;
+        if (s->value) v = eval_expr(s->value.get(), env);
+        throw ReturnSignal{std::move(v)};
+    } else if (auto* s = dynamic_cast<const PrintStmt*>(stmt)) {
+        for (size_t i = 0; i < s->args.size(); ++i) {
+            if (i > 0) out_ << " ";
+            out_ << eval_expr(s->args[i].get(), env).to_string();
+        }
+        out_ << "\n";
+    } else if (auto* s = dynamic_cast<const ExprStmt*>(stmt)) {
+        eval_expr(s->expr.get(), env);
+    } else if (auto* s = dynamic_cast<const FnDecl*>(stmt)) {
+        FunctionValue fv;
+        fv.name = s->name;
+        fv.decl = s;
+        fv.closure = env;
+        env->define(s->name, Value(fv), false);
+    } else if (dynamic_cast<const StructDecl*>(stmt)) {
+        // Struct layout verified during semantic analysis
+    } else if (auto* en = dynamic_cast<const EnumDecl*>(stmt)) {
+        auto ns = std::make_shared<ModuleNamespace>();
+        ns->name = en->name;
+        for (size_t i = 0; i < en->variants.size(); ++i) {
+            ns->exports[en->variants[i]] = Value(EnumValue{en->name, en->variants[i], static_cast<int64_t>(i)});
+        }
+        env->define(en->name, Value(ns), false);
+    } else if (dynamic_cast<const ImportStmt*>(stmt)) {
+        // Handled by ModuleLoader and execute_graph
+    } else if (auto* m = dynamic_cast<const ModelDecl*>(stmt)) {
+        declared_models_.push_back(m->name);
+        std::vector<Layer> layers;
+        for (const auto& spec : m->layers) {
+            if (spec.name == "dense" || spec.name == "linear") {
+                if (spec.args.size() != 2) {
+                    throw RuntimeError("Model layer '" + spec.name + "' requires (in_features, out_features)", m->span);
+                }
+                Value in_v = eval_expr(spec.args[0].value.get(), env);
+                Value out_v = eval_expr(spec.args[1].value.get(), env);
+                layers.push_back(Layer::make_linear(in_v.as_int(), out_v.as_int()));
+            } else if (spec.name == "relu") {
+                layers.push_back(Layer::make_activation(LayerKind::ReLU));
+            } else if (spec.name == "sigmoid") {
+                layers.push_back(Layer::make_activation(LayerKind::Sigmoid));
+            } else if (spec.name == "tanh") {
+                layers.push_back(Layer::make_activation(LayerKind::Tanh));
+            } else if (spec.name == "softmax") {
+                layers.push_back(Layer::make_activation(LayerKind::Softmax));
+            } else if (spec.name == "gelu") {
+                layers.push_back(Layer::make_activation(LayerKind::GELU));
+            } else if (spec.name == "silu") {
+                layers.push_back(Layer::make_activation(LayerKind::SiLU));
+            } else if (spec.name == "dropout") {
+                double p = 0.5;
+                if (!spec.args.empty()) {
+                    Value pv = eval_expr(spec.args[0].value.get(), env);
+                    p = pv.is_float() ? std::get<double>(pv.data) : static_cast<double>(std::get<int64_t>(pv.data));
+                }
+                layers.push_back(Layer::make_dropout(p));
+            } else if (spec.name == "batch_norm") {
+                if (spec.args.empty()) throw RuntimeError("batch_norm requires num_features", m->span);
+                int64_t nf = std::get<int64_t>(eval_expr(spec.args[0].value.get(), env).data);
+                layers.push_back(Layer::make_batch_norm(nf));
+            } else {
+                throw RuntimeError("Unsupported layer '" + spec.name + "' in model '" + m->name + "'", m->span);
+            }
+        }
+        env->define(m->name, Value(ModelValue::create(m->name, std::move(layers))), false);
+    } else if (auto* ds = dynamic_cast<const DatasetDecl*>(stmt)) {
+        declared_datasets_.push_back(ds->name);
+        std::string source_path;
+        bool has_header = true;
+        int64_t label_col = -1;
+        bool do_norm = false;
+        TensorPtr feats, labels;
+        for (const auto& prop : ds->properties) {
+            Value v = eval_expr(prop.value.get(), env);
+            if (prop.key == "source" && v.is_string()) source_path = std::get<std::string>(v.data);
+            else if (prop.key == "header" && v.is_bool()) has_header = std::get<bool>(v.data);
+            else if (prop.key == "label_col" && v.is_int()) label_col = v.as_int();
+            else if (prop.key == "normalize" && v.is_bool()) do_norm = std::get<bool>(v.data);
+            else if (prop.key == "features" && v.is_tensor()) feats = std::get<TensorPtr>(v.data);
+            else if (prop.key == "labels" && v.is_tensor()) labels = std::get<TensorPtr>(v.data);
+        }
+        try {
+            DatasetPtr d_ptr;
+            if (!source_path.empty()) {
+                d_ptr = DatasetValue::load_csv(source_path, has_header, label_col);
+            } else if (feats && labels) {
+                d_ptr = DatasetValue::from_tensors(feats, labels);
+            } else {
+                throw RuntimeError("dataset '" + ds->name + "' requires 'source' CSV path or 'features'+'labels' tensors", ds->span);
+            }
+            if (do_norm) d_ptr = d_ptr->normalize();
+            env->define(ds->name, Value(d_ptr), false);
+        } catch (const RuntimeError&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw RuntimeError(e.what(), ds->span);
+        }
+    } else if (auto* tr = dynamic_cast<const TrainStmt*>(stmt)) {
+        Value mv = env->get(tr->model_name, tr->span);
+        Value dv = env->get(tr->dataset_name, tr->span);
+        if (!mv.is_model()) throw RuntimeError("'" + tr->model_name + "' is not a model", tr->span);
+        if (!dv.is_dataset()) throw RuntimeError("'" + tr->dataset_name + "' is not a dataset", tr->span);
+
+        ModelPtr model = std::get<ModelPtr>(mv.data);
+        DatasetPtr dataset = std::get<DatasetPtr>(dv.data);
+
+        std::string opt_name = "adam";
+        std::string loss_name = "mse";
+        int64_t epochs = 10;
+        double lr = 0.01;
+        int64_t batch_size = dataset->size();
+
+        for (const auto& cfg : tr->config) {
+            Value v = eval_expr(cfg.value.get(), env);
+            if (cfg.key == "optimizer" && v.is_string()) opt_name = std::get<std::string>(v.data);
+            else if (cfg.key == "loss" && v.is_string()) loss_name = std::get<std::string>(v.data);
+            else if (cfg.key == "epochs" && v.is_int()) epochs = v.as_int();
+            else if (cfg.key == "lr" && v.is_number()) lr = v.as_double();
+            else if (cfg.key == "batch" && v.is_int()) batch_size = v.as_int();
+        }
+
+        try {
+            OptimizerPtr opt = (opt_name == "sgd")
+                ? OptimizerValue::make_sgd(model->parameters(), lr)
+                : OptimizerValue::make_adam(model->parameters(), lr);
+
+            for (int64_t ep = 0; ep < epochs; ++ep) {
+                auto batches = dataset->batches(batch_size, true, static_cast<uint64_t>(42 + ep));
+                for (const auto& [bx, by] : batches) {
+                    opt->zero_grad();
+                    TensorPtr pred = model->forward(bx);
+                    TensorPtr loss = (loss_name == "cross_entropy")
+                        ? tensor_cross_entropy_loss(pred, by)
+                        : tensor_mse_loss(pred, by);
+                    tensor_backward(loss);
+                    opt->step();
+                }
+            }
+        } catch (const std::exception& e) {
+            throw RuntimeError(e.what(), tr->span);
+        }
+    } else {
+        throw RuntimeError("Unsupported statement in runtime", stmt->span);
+    }
+}
+
+Value Interpreter::call_function(const FunctionValue& fn, const std::vector<Value>& args, const SourceSpan& span) {
+    auto t0 = profiling_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    struct ProfGuard {
+        bool active;
+        std::string name;
+        std::chrono::steady_clock::time_point start;
+        std::unordered_map<std::string, ProfileEntry>& data;
+        ~ProfGuard() {
+            if (active) {
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                auto& e = data[name];
+                ++e.calls;
+                e.total_ms += ms;
+            }
+        }
+    } prof_guard{profiling_, fn.name.empty() ? "<anon>" : fn.name, t0, profile_data_};
+    if (fn.native_fn) {
+        try {
+            return fn.native_fn(args);
+        } catch (const RuntimeError&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw RuntimeError(e.what(), span);
+        }
+    }
+    if (!fn.decl) {
+        throw RuntimeError("Invalid function object '" + fn.name + "'", span);
+    }
+    if (args.size() != fn.decl->params.size()) {
+        throw RuntimeError(
+            "Function '" + fn.name + "' expected " + std::to_string(fn.decl->params.size()) +
+            " argument(s), got " + std::to_string(args.size()),
+            span
+        );
+    }
+    auto fn_env = std::make_shared<Environment>(fn.closure);
+    for (size_t i = 0; i < args.size(); ++i) {
+        fn_env->define(fn.decl->params[i].name, args[i], false);
+    }
+
+    // REX-v4.1.0 P1.4: bounded recursion. v4.0.0 recursed until the OS killed the
+    // process (0xC00000FD). Checking here keeps the guard on the REX call graph
+    // only, so C++ helpers that recurse internally are unaffected.
+    if (max_call_depth_ != 0 && call_depth_ >= max_call_depth_) {
+        throw RuntimeError("Maximum recursion depth of " + std::to_string(max_call_depth_) +
+                               " exceeded in '" + (fn.name.empty() ? std::string("<anonymous>") : fn.name) +
+                               "' (see --max-depth)",
+                           span);
+    }
+    ++call_depth_;
+    struct DepthGuard {
+        uint32_t& d;
+        ~DepthGuard() { --d; }
+    } depth_guard{call_depth_};
+
+    try {
+        for (const auto& st : fn.decl->body->statements) {
+            exec_stmt(st.get(), fn_env);
+        }
+    } catch (ReturnSignal& ret) {
+        return ret.value;
+    }
+    return Value{};
+}
+
+Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env) {
+    if (auto* e = dynamic_cast<const IntLitExpr*>(expr)) {
+        return Value(e->value);
+    }
+    if (auto* e = dynamic_cast<const FloatLitExpr*>(expr)) {
+        return Value(e->value);
+    }
+    if (auto* e = dynamic_cast<const StringLitExpr*>(expr)) {
+        return Value(e->value);
+    }
+    if (auto* e = dynamic_cast<const BoolLitExpr*>(expr)) {
+        return Value(e->value);
+    }
+    if (dynamic_cast<const NullLitExpr*>(expr)) {
+        return Value{};
+    }
+    if (auto* e = dynamic_cast<const IdentExpr*>(expr)) {
+        return env->get(e->name, e->span);
+    }
+    if (auto* e = dynamic_cast<const MapLitExpr*>(expr)) {
+        auto mp = std::make_shared<std::map<std::string, Value>>();
+        for (const auto& kv : e->entries) {
+            (*mp)[kv.key] = eval_expr(kv.value.get(), env);
+        }
+        return Value(mp);
+    }
+    if (auto* e = dynamic_cast<const ArrayLitExpr*>(expr)) {
+        auto vec = std::make_shared<std::vector<Value>>();
+        vec->reserve(e->elements.size());
+        for (const auto& el : e->elements) {
+            vec->push_back(eval_expr(el.get(), env));
+        }
+        return Value(vec);
+    }
+    if (auto* e = dynamic_cast<const StructInitExpr*>(expr)) {
+        auto st = std::make_shared<StructInstance>();
+        st->type_name = e->struct_name;
+        for (const auto& f : e->fields) {
+            st->fields[f.name] = eval_expr(f.value.get(), env);
+        }
+        return Value(st);
+    }
+    if (auto* e = dynamic_cast<const MemberExpr*>(expr)) {
+        Value target = eval_expr(e->target.get(), env);
+        if (target.is_struct()) {
+            const auto& st = *std::get<StructPtr>(target.data);
+            auto it = st.fields.find(e->member);
+            if (it == st.fields.end()) {
+                throw RuntimeError("Struct '" + st.type_name + "' has no field '" + e->member + "'", e->span);
+            }
+            return it->second;
+        }
+        if (target.is_module()) {
+            const auto& mod = *std::get<ModuleNamespacePtr>(target.data);
+            auto it = mod.exports.find(e->member);
+            if (it == mod.exports.end()) {
+                throw RuntimeError("'" + mod.name + "' has no member '" + e->member + "'", e->span);
+            }
+            return it->second;
+        }
+        if (target.is_map()) {
+            const auto& mp = *std::get<MapPtr>(target.data);
+            auto it = mp.find(e->member);
+            if (it == mp.end()) return Value{};
+            return it->second;
+        }
+        throw RuntimeError("Cannot access member '." + e->member + "' on value of type '" + target.type_name() + "'", e->span);
+    }
+    if (auto* e = dynamic_cast<const IndexExpr*>(expr)) {
+        Value target = eval_expr(e->target.get(), env);
+        Value idx = eval_expr(e->index.get(), env);
+        if (target.is_map() && idx.is_string()) {
+            const auto& mp = *std::get<MapPtr>(target.data);
+            auto it = mp.find(std::get<std::string>(idx.data));
+            if (it == mp.end()) return Value{};
+            return it->second;
+        }
+        if (!target.is_array() || !idx.is_int()) {
+            throw RuntimeError("Indexing requires an array and an integer index", e->span);
+        }
+        const auto& vec = *std::get<ArrayPtr>(target.data);
+        int64_t i = std::get<int64_t>(idx.data);
+        if (i < 0 || static_cast<size_t>(i) >= vec.size()) {
+            throw RuntimeError("Array index out of bounds", e->span);
+        }
+        return vec[static_cast<size_t>(i)];
+    }
+    if (auto* e = dynamic_cast<const InferExpr*>(expr)) {
+        Value mv = eval_expr(e->model.get(), env);
+        Value iv = eval_expr(e->input.get(), env);
+        if (!mv.is_model() || !iv.is_tensor()) {
+            throw RuntimeError("'infer' requires a model and a tensor input", e->span);
+        }
+        try {
+            return Value(std::get<ModelPtr>(mv.data)->forward(std::get<TensorPtr>(iv.data)));
+        } catch (const std::exception& err) {
+            throw RuntimeError(err.what(), e->span);
+        }
+    }
+    if (auto* e = dynamic_cast<const UnaryExpr*>(expr)) {
+        Value v = eval_expr(e->operand.get(), env);
+        if (e->op == "!") return Value(!v.is_truthy());
+        if (e->op == "-") {
+            if (v.is_int()) return Value(-std::get<int64_t>(v.data));
+            if (v.is_float()) return Value(-std::get<double>(v.data));
+            if (v.is_tensor()) return Value(tensor_neg(std::get<TensorPtr>(v.data)));
+            throw RuntimeError("Unary '-' requires a numeric or tensor operand", e->span);
+        }
+    }
+    if (auto* e = dynamic_cast<const BinaryExpr*>(expr)) {
+        if (e->op == "&&") {
+            Value l = eval_expr(e->left.get(), env);
+            if (!l.is_truthy()) return Value(false);
+            return Value(eval_expr(e->right.get(), env).is_truthy());
+        }
+        if (e->op == "||") {
+            Value l = eval_expr(e->left.get(), env);
+            if (l.is_truthy()) return Value(true);
+            return Value(eval_expr(e->right.get(), env).is_truthy());
+        }
+
+        Value l = eval_expr(e->left.get(), env);
+        Value r = eval_expr(e->right.get(), env);
+
+        // Tensor arithmetic (+, -, *, /) including tensor-scalar broadcasting
+        if (l.is_tensor() || r.is_tensor()) {
+            TensorPtr lt = l.is_tensor() ? std::get<TensorPtr>(l.data)
+                         : (l.is_number() ? Tensor::full({}, l.as_double(), DType::F64, false) : nullptr);
+            TensorPtr rt = r.is_tensor() ? std::get<TensorPtr>(r.data)
+                         : (r.is_number() ? Tensor::full({}, r.as_double(), DType::F64, false) : nullptr);
+            if (lt && rt) {
+                try {
+                    if (e->op == "+") return Value(tensor_add(lt, rt));
+                    if (e->op == "-") return Value(tensor_sub(lt, rt));
+                    if (e->op == "*") return Value(tensor_mul(lt, rt));
+                    if (e->op == "/") return Value(tensor_div(lt, rt));
+                } catch (const std::exception& err) {
+                    throw RuntimeError(err.what(), e->span);
+                }
+            }
+        }
+
+        if (e->op == "+") {
+            if (l.is_string() && r.is_string()) {
+                return Value(std::get<std::string>(l.data) + std::get<std::string>(r.data));
+            }
+            if (l.is_int() && r.is_int()) {
+                return Value(std::get<int64_t>(l.data) + std::get<int64_t>(r.data));
+            }
+            if (l.is_number() && r.is_number()) {
+                return Value(l.as_double() + r.as_double());
+            }
+            throw RuntimeError("Operator '+' requires two numbers, two strings, or tensors", e->span);
+        }
+        if (e->op == "-") {
+            if (l.is_int() && r.is_int()) return Value(std::get<int64_t>(l.data) - std::get<int64_t>(r.data));
+            if (l.is_number() && r.is_number()) return Value(l.as_double() - r.as_double());
+            throw RuntimeError("Operator '-' requires numeric or tensor operands", e->span);
+        }
+        if (e->op == "*") {
+            if (l.is_int() && r.is_int()) return Value(std::get<int64_t>(l.data) * std::get<int64_t>(r.data));
+            if (l.is_number() && r.is_number()) return Value(l.as_double() * r.as_double());
+            throw RuntimeError("Operator '*' requires numeric or tensor operands", e->span);
+        }
+        if (e->op == "/") {
+            if (!l.is_number() || !r.is_number()) throw RuntimeError("Operator '/' requires numeric or tensor operands", e->span);
+            if (r.as_double() == 0.0) throw RuntimeError("Division by zero", e->span);
+            if (l.is_int() && r.is_int()) return Value(std::get<int64_t>(l.data) / std::get<int64_t>(r.data));
+            return Value(l.as_double() / r.as_double());
+        }
+        if (e->op == "%") {
+            if (l.is_int() && r.is_int()) {
+                int64_t rv = std::get<int64_t>(r.data);
+                if (rv == 0) throw RuntimeError("Modulo by zero", e->span);
+                return Value(std::get<int64_t>(l.data) % rv);
+            }
+            throw RuntimeError("Operator '%' requires integer operands", e->span);
+        }
+        if (e->op == "==") return Value(values_equal(l, r));
+        if (e->op == "!=") return Value(!values_equal(l, r));
+        if (e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=") {
+            if (!l.is_number() || !r.is_number()) {
+                throw RuntimeError("Comparison operator '" + e->op + "' requires numeric operands", e->span);
+            }
+            double ld = l.as_double();
+            double rd = r.as_double();
+            if (e->op == "<") return Value(ld < rd);
+            if (e->op == "<=") return Value(ld <= rd);
+            if (e->op == ">") return Value(ld > rd);
+            return Value(ld >= rd);
+        }
+    }
+    if (auto* e = dynamic_cast<const CallExpr*>(expr)) {
+        Value callee = eval_expr(e->callee.get(), env);
+        if (!callee.is_function()) {
+            throw RuntimeError("Attempted to call non-function value of type '" + callee.type_name() + "'", e->span);
+        }
+        std::vector<Value> args;
+        args.reserve(e->args.size());
+        for (const auto& a : e->args) {
+            args.push_back(eval_expr(a.value.get(), env));
+        }
+        return call_function(std::get<FunctionValue>(callee.data), args, e->span);
+    }
+    if (auto* e = dynamic_cast<const PipelineExpr*>(expr)) {
+        Value lhs = eval_expr(e->left.get(), env);
+        if (auto* rhs_call = dynamic_cast<const CallExpr*>(e->right.get())) {
+            Value callee = eval_expr(rhs_call->callee.get(), env);
+            if (!callee.is_function()) {
+                throw RuntimeError("Pipeline target is not a function", e->span);
+            }
+            std::vector<Value> args;
+            args.push_back(std::move(lhs));
+            for (const auto& a : rhs_call->args) {
+                args.push_back(eval_expr(a.value.get(), env));
+            }
+            return call_function(std::get<FunctionValue>(callee.data), args, e->span);
+        }
+        Value rhs_fn = eval_expr(e->right.get(), env);
+        if (!rhs_fn.is_function()) {
+            throw RuntimeError("Pipeline right-hand side must be a function or call", e->span);
+        }
+        return call_function(std::get<FunctionValue>(rhs_fn.data), {std::move(lhs)}, e->span);
+    }
+
+    throw RuntimeError("Unsupported expression in runtime", expr->span);
+}
+
+} // namespace rex
