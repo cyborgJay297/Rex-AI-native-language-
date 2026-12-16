@@ -1,39 +1,47 @@
 
 
-# Unfinished project — use at your own risk
+# REX Programming Language (v4.1.0)
 
+**REX** (`.rex`) is an AI-native programming language, optimizing bytecode compiler, stack VM, tensor engine, deep learning framework, and package ecosystem implemented in **C++20**. Python is not required to build or run REX; the optional local HTTP/HTTPS integration tests use Python when available.
 
-# REX Programming Language (v4.0.0)
-
-**REX** (`.rex`) is an independent, AI-native programming language, optimizing bytecode compiler, stack VM, tensor engine, deep learning framework, and package ecosystem implemented in **C++20** with zero Python dependencies.
-
-## Features in v4.0.0
+## Features in v4.1.0
 - **Compiler & Execution:** Lexer, recursive-descent parser, module loader, static semantic analyzer (`const`, `let`, `var`, types, mutability), tree-walk interpreter, optimizing bytecode compiler (constant folding + dead-code elimination), `.rexc` binary format with FNV-1a checksums, stack `BytecodeVM`, interactive debugger (`rex debug`), and native executable builder (`rex build`).
+- **Language and VM:** Functions, structs, enums, imports, control flow, pattern matching, exceptions, arrays/maps, model and dataset declarations, and bytecode execution for supported model declarations.
 - **Universal CPU Backend:** Runtime CPUID + OSXSAVE detection (`Generic`, `SSE2`, `AVX2`, `AVX-512F`, `NEON` guards), multi-ISA SIMD kernels (`simd_add_f32`, `simd_matmul_f32`, etc.), and `CpuThreadPool`.
-- **Honest Multi-Backend GPU Architecture:** Probes `CPU`, `CUDA`, `ROCm`, `Vulkan`, `SYCL`, and `OpenCL` via `capability_matrix()` and `dlopen`; never reports a GPU backend as `compute_ready` unless runtime, driver, allocation, and kernels all succeed.
+- **GPU Capability Reporting:** Probes `CPU`, `CUDA`, `ROCm`, `Vulkan`, `SYCL`, and `OpenCL` via `capability_matrix()`; GPU compute is reported ready only when a usable backend and kernels are available. CUDA and Vulkan builds are optional; other GPU backends may be report-only.
 - **Tensor & Autograd:** Compact dtypes (`f16`, `bf16`, `i8`, `u8`, `i16`, `u16`, `u32`, `u64`, `bool`, `f32`, `f64`), `tensor_cat`, `tensor_stack`, `bmm`, `layer_norm`, `masked_fill`, `tensor_is_finite`, `tensor_gather`, `tensor_scatter`, `set_grad_enabled(false)` (`no_grad`), and `tensor_jvp_fd`.
-- **Deep Learning & Distributed:** `positional_encoding`, `multi_head_attention`, `TransformerBlock`, `LSTMCell`, `GRUCell`, `EarlyStopping`, and `distributed_all_reduce_grads`.
+- **Deep Learning:** Neural-network layers and models, optimizers, autograd, training and inference helpers, `positional_encoding`, `multi_head_attention`, `TransformerBlock`, `LSTMCell`, `GRUCell`, and `EarlyStopping`.
 - **Data, Networking, Concurrency & Interop:** JSONL & `REXD` binary datasets, `PPM` image & `WAV` audio loaders, RFC 6455 WebSocket client (`ws_connect`, `ws_send`, `ws_recv`, `ws_close`), concurrency primitives (`chan_*`, `mutex_*`, `atomic_*`), C ABI FFI (`ffi_open`, `ffi_call_i64`, `ffi_call_f64`, `ffi_close`), and native binary Protobuf ONNX (`export_onnx`, `import_onnx`).
-- **Developer Tooling:** `rex lint`, `rex lsp` (JSON-RPC 2.0 over stdio), `rex pkg` (`init`, `add`, `install`, `list`, `publish`).
+- **Developer Tooling:** `rex lint`, a minimal `rex lsp` JSON-RPC stdio endpoint (initialize/shutdown/exit), and package commands (`init`, `add`, `remove`, `install`, `update`, `list`, `search`, `info`). `rex publish` currently writes a local manifest digest; it does not upload to a registry.
 
 ## Build & Test
+
+Requires CMake 3.20+, a C++20 compiler, Ninja (for the commands below), and OpenSSL development files. On Windows, use MSYS2 UCRT64 or MSVC with the required dependencies available to CMake.
+
 ```bash
-make clean && make -j2
-make test    # 137 automated tests (v1/v2/v4)
-make fuzz    # 10,000 deterministic fuzz inputs across 5 targets
-make bench   # CPU SIMD, VM vs Interpreter, Transformer, REXD, ONNX benchmarks
+cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cmake
+ctest --test-dir build-cmake --output-on-failure
 ```
 
+The CTest suite includes unit/integration tests and 10,000 deterministic fuzz inputs across five parser, bytecode, binary-loader, and manifest targets. Build with `-DREX_WERROR=ON` to treat compiler warnings as errors. Benchmarks are built by default as `build-cmake/rex_bench`.
+
 ## Quick CLI Usage
+
+Run these commands from the repository root. On Windows, use `build-cmake\rex.exe` in place of `build-cmake/rex`.
+
 ```bash
-./bin/rex version
-./bin/rex check examples/v4_transformer_attention.rex
-./bin/rex run examples/v4_transformer_attention.rex
-./bin/rex vm examples/v4_bytecode_simd_concurrency.rex
-./bin/rex compile examples/v4_onnx_and_rexd.rex -o out.rexc
-./bin/rex build examples/v4_bytecode_simd_concurrency.rex -o my_app
-./bin/rex lint examples/v4_transformer_attention.rex
+build-cmake/rex version
+build-cmake/rex check examples/v4_transformer_attention.rex
+build-cmake/rex run examples/v4_transformer_attention.rex
+build-cmake/rex vm examples/v4_bytecode_simd_concurrency.rex
+build-cmake/rex compile examples/v4_onnx_and_rexd.rex -o out.rexc
+build-cmake/rex build examples/v4_bytecode_simd_concurrency.rex -o my_app
+build-cmake/rex lint examples/v4_transformer_attention.rex
+build-cmake/rex run examples/train_xor.rex
 ```
+
+The XOR example trains a small neural network and demonstrates saving, loading, and running inference with the trained model.
 
 ## Documentation
 - `docs/language_spec.md`
