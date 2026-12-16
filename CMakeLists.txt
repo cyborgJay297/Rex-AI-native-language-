@@ -179,6 +179,27 @@ target_link_libraries(rex PRIVATE rex_core)
 target_compile_definitions(rex PRIVATE
   "REX_OPENSSL_SSL_LINKER_FILE=\"$<TARGET_LINKER_FILE:OpenSSL::SSL>\""
   "REX_OPENSSL_CRYPTO_LINKER_FILE=\"$<TARGET_LINKER_FILE:OpenSSL::Crypto>\"")
+if(UNIX AND OPENSSL_USE_STATIC_LIBS)
+  find_package(PkgConfig REQUIRED)
+  execute_process(
+    COMMAND ${PKG_CONFIG_EXECUTABLE} --static --libs openssl
+    RESULT_VARIABLE REX_OPENSSL_PKG_CONFIG_RESULT
+    OUTPUT_VARIABLE REX_OPENSSL_PKG_CONFIG_FLAGS
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT REX_OPENSSL_PKG_CONFIG_RESULT EQUAL 0)
+    message(FATAL_ERROR "pkg-config could not report static OpenSSL linker dependencies")
+  endif()
+  separate_arguments(REX_OPENSSL_PKG_CONFIG_ARGS UNIX_COMMAND "${REX_OPENSSL_PKG_CONFIG_FLAGS}")
+  set(REX_OPENSSL_NATIVE_EXTRA_LINK_ARGS "")
+  foreach(REX_OPENSSL_ARG IN LISTS REX_OPENSSL_PKG_CONFIG_ARGS)
+    if(NOT REX_OPENSSL_ARG STREQUAL "-lssl" AND NOT REX_OPENSSL_ARG STREQUAL "-lcrypto")
+      list(APPEND REX_OPENSSL_NATIVE_EXTRA_LINK_ARGS "${REX_OPENSSL_ARG}")
+    endif()
+  endforeach()
+  list(JOIN REX_OPENSSL_NATIVE_EXTRA_LINK_ARGS " " REX_OPENSSL_NATIVE_EXTRA_LINK_FLAGS)
+  target_compile_definitions(rex PRIVATE
+    "REX_OPENSSL_NATIVE_EXTRA_LINK_FLAGS=\"${REX_OPENSSL_NATIVE_EXTRA_LINK_FLAGS}\"")
+endif()
 
 if(REX_BUILD_TESTS)
   add_executable(rex_tests tests/test_main.cpp tests/test_v2.cpp tests/test_v4.cpp)

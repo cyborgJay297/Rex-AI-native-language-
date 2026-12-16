@@ -32,11 +32,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libssl-dev
+          sudo apt-get install -y cmake ninja-build libssl-dev pkg-config
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
-        run: brew install cmake ninja openssl@3
+        run: brew install cmake ninja openssl@3 pkg-config
 
       - uses: msys2/setup-msys2@v2
         if: runner.os == 'Windows'

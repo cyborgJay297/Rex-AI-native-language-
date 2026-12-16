@@ -433,6 +433,10 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
 #else
     argv.insert(argv.end(), {"-lssl", "-lcrypto"});
 #endif
+#if defined(REX_OPENSSL_NATIVE_EXTRA_LINK_FLAGS)
+    std::istringstream extra_link_flags(REX_OPENSSL_NATIVE_EXTRA_LINK_FLAGS);
+    for (std::string arg; extra_link_flags >> arg;) argv.push_back(std::move(arg));
+#endif
     if (rex::platform::os_info().kind == rex::platform::OsKind::Windows) {
         argv.insert(argv.end(), {"-lws2_32", "-lshell32", "-ladvapi32", "-static-libgcc", "-static-libstdc++"});
     } else {
