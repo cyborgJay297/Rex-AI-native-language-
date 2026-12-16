@@ -56,7 +56,11 @@ uint64_t pb_read_varint(const std::vector<uint8_t>& buf, size_t& pos) {
     int shift = 0;
     while (pos < buf.size()) {
         uint8_t b = buf[pos++];
-        res |= static_cast<uint64_t>(b & 0x7F) << shift;
+        uint64_t payload = static_cast<uint64_t>(b & 0x7F);
+        if (shift >= 64 || (shift == 63 && payload > 1)) {
+            throw std::runtime_error("ONNX protobuf varint overflow");
+        }
+        res |= payload << shift;
         if ((b & 0x80) == 0) return res;
         shift += 7;
         if (shift > 63) throw std::runtime_error("ONNX protobuf varint overflow");
@@ -66,9 +70,11 @@ uint64_t pb_read_varint(const std::vector<uint8_t>& buf, size_t& pos) {
 
 std::vector<uint8_t> pb_read_bytes(const std::vector<uint8_t>& buf, size_t& pos) {
     uint64_t len = pb_read_varint(buf, pos);
-    if (pos + len > buf.size()) throw std::runtime_error("ONNX protobuf length out of bounds");
-    std::vector<uint8_t> out(buf.begin() + pos, buf.begin() + pos + len);
-    pos += len;
+    if (len > buf.size() - pos) throw std::runtime_error("ONNX protobuf length out of bounds");
+    size_t clen = static_cast<size_t>(len);
+    if (pos > buf.size() || clen > buf.size() - pos) throw std::runtime_error("ONNX protobuf length out of bounds");
+    std::vector<uint8_t> out(buf.begin() + pos, buf.begin() + pos + clen);
+    pos += clen;
     return out;
 }
 

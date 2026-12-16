@@ -76,11 +76,23 @@ struct BcFunction {
     uint32_t end_ip = 0;
 };
 
+struct BcModelLayer {
+    std::string name;
+    std::vector<int64_t> int_args;
+    std::vector<double> float_args;
+};
+
+struct BcModel {
+    std::string name;
+    std::vector<BcModelLayer> layers;
+};
+
 struct BytecodeProgram {
     uint32_t version = 1;
     std::vector<BcConstant> constants;
     std::vector<std::string> names;
     std::vector<BcFunction> functions;
+    std::vector<BcModel> models;
     std::vector<BcInstruction> code;
 
     // Optimization stats

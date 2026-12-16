@@ -69,7 +69,7 @@ private:
     // being far more depth than any shipped example uses. Raise it with
     // `rex run app.rex --max-depth=N`; values near the measured ceiling will
     // still fault, because the OS stack is finite.
-    static constexpr uint32_t kDefaultMaxCallDepth = 400;
+    static constexpr uint32_t kDefaultMaxCallDepth = 64;
     uint32_t max_call_depth_ = kDefaultMaxCallDepth;
     uint32_t call_depth_ = 0;
 

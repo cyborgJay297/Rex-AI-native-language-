@@ -114,12 +114,12 @@ int64_t get_dimension(const std::vector<uint8_t>& b, size_t& p, size_t limit,
 // Computes rows*cols with overflow detection and a global element cap.
 size_t checked_element_count(int64_t rows, int64_t cols, size_t available_bytes) {
     if (rows <= 0 || cols <= 0) throw std::runtime_error("Invalid REXD dimensions");
-    unsigned __int128 product = static_cast<unsigned __int128>(rows) *
-                                static_cast<unsigned __int128>(cols);
-    if (product > static_cast<unsigned __int128>(kMaxRexdElements)) {
+    uint64_t ur = static_cast<uint64_t>(rows);
+    uint64_t uc = static_cast<uint64_t>(cols);
+    if (ur != 0 && uc > kMaxRexdElements / ur) {
         throw std::runtime_error("REXD declares an implausibly large tensor");
     }
-    size_t count = static_cast<size_t>(product);
+    size_t count = static_cast<size_t>(ur * uc);
     // Every element costs exactly 8 bytes; refuse before allocating so a
     // truncated file can never trigger a giant allocation.
     if (count > available_bytes / 8) {

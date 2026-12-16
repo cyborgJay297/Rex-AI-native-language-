@@ -43,6 +43,7 @@ const char* opcode_name(OpCode op) {
         case OpCode::INDEX_SET: return "INDEX_SET";
         case OpCode::MEMBER_GET: return "MEMBER_GET";
         case OpCode::ITER_NEXT: return "ITER_NEXT";
+        case OpCode::MODEL_DECL: return "MODEL_DECL";
         case OpCode::HALT: return "HALT";
     }
     return "UNKNOWN";
@@ -100,6 +101,16 @@ bool validate_bytecode(const BytecodeProgram& prog, std::string& out_error) {
             case OpCode::MEMBER_GET:
                 if (ins.a >= prog.names.size()) {
                     out_error = "Invalid name index at ip=" + std::to_string(ip);
+                    return false;
+                }
+                break;
+            case OpCode::MODEL_DECL:
+                if (ins.a >= prog.names.size()) {
+                    out_error = "Invalid model name index at ip=" + std::to_string(ip);
+                    return false;
+                }
+                if (ins.b >= prog.models.size()) {
+                    out_error = "Invalid model index at ip=" + std::to_string(ip);
                     return false;
                 }
                 break;
@@ -167,7 +178,7 @@ uint64_t read_u64(const std::vector<uint8_t>& buf, size_t& pos) {
 }
 std::string read_str(const std::vector<uint8_t>& buf, size_t& pos) {
     uint32_t len = read_u32(buf, pos);
-    if (pos + len > buf.size()) throw std::runtime_error("Truncated string in .rexc file");
+    if (len > buf.size() - pos) throw std::runtime_error("Truncated string in .rexc file");
     std::string s(reinterpret_cast<const char*>(buf.data() + pos), len);
     pos += len;
     return s;
@@ -210,6 +221,23 @@ void save_rexc(const BytecodeProgram& prog, const std::string& path) {
         write_u32(buf, f.end_ip);
     }
 
+    write_u32(buf, static_cast<uint32_t>(prog.models.size()));
+    for (const auto& m : prog.models) {
+        write_str(buf, m.name);
+        write_u32(buf, static_cast<uint32_t>(m.layers.size()));
+        for (const auto& l : m.layers) {
+            write_str(buf, l.name);
+            write_u32(buf, static_cast<uint32_t>(l.int_args.size()));
+            for (int64_t v : l.int_args) write_u64(buf, static_cast<uint64_t>(v));
+            write_u32(buf, static_cast<uint32_t>(l.float_args.size()));
+            for (double v : l.float_args) {
+                uint64_t bits = 0;
+                std::memcpy(&bits, &v, 8);
+                write_u64(buf, bits);
+            }
+        }
+    }
+
     write_u32(buf, static_cast<uint32_t>(prog.code.size()));
     for (const auto& ins : prog.code) {
         write_u8(buf, static_cast<uint8_t>(ins.op));
@@ -224,6 +252,8 @@ void save_rexc(const BytecodeProgram& prog, const std::string& path) {
     std::ofstream out(path, std::ios::binary);
     if (!out) throw std::runtime_error("Cannot open '" + path + "' for writing .rexc");
     out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    out.flush();
+    if (!out) throw std::runtime_error("Failed writing .rexc file '" + path + "'");
 }
 
 BytecodeProgram load_rexc(const std::string& path) {
@@ -277,6 +307,32 @@ BytecodeProgram load_rexc(const std::string& path) {
         f.entry_ip = read_u32(buf, pos);
         f.end_ip = read_u32(buf, pos);
         prog.functions.push_back(std::move(f));
+    }
+
+    if (pos < buf.size()) {
+        uint32_t n_models = read_u32(buf, pos);
+        for (uint32_t i = 0; i < n_models; ++i) {
+            BcModel m;
+            m.name = read_str(buf, pos);
+            uint32_t n_layers = read_u32(buf, pos);
+            for (uint32_t j = 0; j < n_layers; ++j) {
+                BcModelLayer l;
+                l.name = read_str(buf, pos);
+                uint32_t n_int = read_u32(buf, pos);
+                for (uint32_t k = 0; k < n_int; ++k) {
+                    l.int_args.push_back(static_cast<int64_t>(read_u64(buf, pos)));
+                }
+                uint32_t n_float = read_u32(buf, pos);
+                for (uint32_t k = 0; k < n_float; ++k) {
+                    uint64_t bits = read_u64(buf, pos);
+                    double v = 0.0;
+                    std::memcpy(&v, &bits, 8);
+                    l.float_args.push_back(v);
+                }
+                m.layers.push_back(std::move(l));
+            }
+            prog.models.push_back(std::move(m));
+        }
     }
 
     uint32_t n_code = read_u32(buf, pos);

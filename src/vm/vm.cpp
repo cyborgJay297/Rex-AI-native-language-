@@ -1,5 +1,6 @@
 #include "vm/vm.hpp"
 #include "runtime/builtins.hpp"
+#include "runtime/nn.hpp"
 
 #include <cmath>
 #include <sstream>
@@ -472,6 +473,48 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
                     stack.push_back(Value(static_cast<int64_t>(i + 1)));
                     stack.push_back(items[static_cast<size_t>(i)]);
                 }
+                ++ip;
+                break;
+            }
+            case OpCode::MODEL_DECL: {
+                if (ins.b >= prog.models.size()) {
+                    throw RuntimeError("VM: invalid model declaration");
+                }
+                const BcModel& bc_model = prog.models[ins.b];
+                std::vector<Layer> layers;
+                layers.reserve(bc_model.layers.size());
+                for (const auto& bc_layer : bc_model.layers) {
+                    if (bc_layer.name == "dense" || bc_layer.name == "linear") {
+                        if (bc_layer.int_args.size() != 2) {
+                            throw RuntimeError("Model layer '" + bc_layer.name + "' requires (in_features, out_features)");
+                        }
+                        layers.push_back(Layer::make_linear(bc_layer.int_args[0], bc_layer.int_args[1]));
+                    } else if (bc_layer.name == "relu") {
+                        layers.push_back(Layer::make_activation(LayerKind::ReLU));
+                    } else if (bc_layer.name == "sigmoid") {
+                        layers.push_back(Layer::make_activation(LayerKind::Sigmoid));
+                    } else if (bc_layer.name == "tanh") {
+                        layers.push_back(Layer::make_activation(LayerKind::Tanh));
+                    } else if (bc_layer.name == "softmax") {
+                        layers.push_back(Layer::make_activation(LayerKind::Softmax));
+                    } else if (bc_layer.name == "gelu") {
+                        layers.push_back(Layer::make_activation(LayerKind::GELU));
+                    } else if (bc_layer.name == "silu") {
+                        layers.push_back(Layer::make_activation(LayerKind::SiLU));
+                    } else if (bc_layer.name == "dropout") {
+                        double p = bc_layer.float_args.empty() ? 0.5 : bc_layer.float_args[0];
+                        if (p < 0.0 || p > 1.0) throw RuntimeError("dropout probability must be in [0, 1]");
+                        layers.push_back(Layer::make_dropout(p));
+                    } else if (bc_layer.name == "batch_norm") {
+                        if (bc_layer.int_args.empty()) throw RuntimeError("batch_norm requires num_features");
+                        layers.push_back(Layer::make_batch_norm(bc_layer.int_args[0]));
+                    } else {
+                        throw RuntimeError("VM: unsupported model layer '" + bc_layer.name + "'");
+                    }
+                }
+                frames.back().env->define(bc_model.name,
+                                          Value(ModelValue::create(bc_model.name, std::move(layers))),
+                                          false);
                 ++ip;
                 break;
             }

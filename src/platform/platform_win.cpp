@@ -39,7 +39,6 @@
 
 // Link Winsock + the conversion helpers without requiring the build system to
 // know about them.
-#pragma comment(lib, "ws2_32.lib")
 
 namespace rex::platform {
 

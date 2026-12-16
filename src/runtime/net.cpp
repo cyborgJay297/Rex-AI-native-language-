@@ -92,6 +92,29 @@ std::string append_query_params(const std::string& url, const std::map<std::stri
     return oss.str();
 }
 
+std::string resolve_redirect_url(const std::string& location, const std::string& base_url) {
+    if (location.rfind("http://", 0) == 0 || location.rfind("https://", 0) == 0) {
+        return location;
+    }
+    ParsedUrl base = parse_url(base_url);
+    std::string host = base.host.find(':') != std::string::npos ? "[" + base.host + "]" : base.host;
+    std::string prefix = base.scheme + "://" + host;
+    if ((base.scheme == "http" && base.port != "80") ||
+        (base.scheme == "https" && base.port != "443")) {
+        prefix += ":" + base.port;
+    }
+    if (!location.empty() && location[0] == '/') return prefix + location;
+
+    std::string base_path = base.path_and_query;
+    size_t slash = base_path.rfind('/');
+    std::string dir = (slash == std::string::npos) ? "/" : base_path.substr(0, slash + 1);
+    return prefix + dir + location;
+}
+
+bool same_origin(const ParsedUrl& a, const ParsedUrl& b) {
+    return a.scheme == b.scheme && to_lower(a.host) == to_lower(b.host) && a.port == b.port;
+}
+
 int connect_tcp(const std::string& host, const std::string& port, int timeout_ms) {
     return platform::tcp_connect(host, port, timeout_ms);
 }
@@ -301,7 +324,8 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
 
 bool is_sensitive_header(const std::string& key) {
     std::string lk = to_lower(key);
-    return lk == "authorization" || lk == "x-api-key" || lk == "x-auth-token" || lk == "proxy-authorization";
+    return lk == "authorization" || lk == "x-api-key" || lk == "x-auth-token" ||
+           lk == "proxy-authorization" || lk == "cookie";
 }
 
 // A literal IPv4/IPv6 address must be verified as an IP, not as a hostname
@@ -429,14 +453,16 @@ HttpResponse http_request(const HttpRequest& req) {
             if (hop == req.max_redirects) {
                 throw std::runtime_error("Exceeded maximum HTTP redirect limit (" + std::to_string(req.max_redirects) + ")");
             }
-            std::string next_url = loc_it->second;
-            if (next_url.rfind("http://", 0) != 0 && next_url.rfind("https://", 0) != 0) {
-                ParsedUrl base = parse_url(cur_url);
-                if (!next_url.empty() && next_url[0] == '/') {
-                    next_url = base.scheme + "://" + base.host + ":" + base.port + next_url;
-                } else {
-                    next_url = base.scheme + "://" + base.host + ":" + base.port + "/" + next_url;
-                }
+            ParsedUrl base = parse_url(cur_url);
+            std::string next_url = resolve_redirect_url(loc_it->second, cur_url);
+            ParsedUrl next = parse_url(next_url);
+            if (!same_origin(base, next)) {
+                cur_req.headers.erase("Authorization");
+                cur_req.headers.erase("authorization");
+                cur_req.headers.erase("Proxy-Authorization");
+                cur_req.headers.erase("proxy-authorization");
+                cur_req.headers.erase("Cookie");
+                cur_req.headers.erase("cookie");
             }
             if (resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_req.method == "POST")) {
                 cur_req.method = "GET";

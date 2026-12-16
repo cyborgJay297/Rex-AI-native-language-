@@ -384,6 +384,24 @@ public:
             bf.end_ip = static_cast<uint32_t>(prog.code.size());
             prog.functions.push_back(std::move(bf));
             patch_jump(skip_jmp, static_cast<uint32_t>(prog.code.size()));
+        } else if (auto* model = dynamic_cast<const ModelDecl*>(s)) {
+            BcModel bc_model;
+            bc_model.name = model->name;
+            for (const auto& layer : model->layers) {
+                BcModelLayer bc_layer;
+                bc_layer.name = layer.name;
+                for (const auto& arg : layer.args) {
+                    ConstVal cv = try_eval_const(arg.value.get());
+                    if (cv.kind == ConstVal::Kind::Int) bc_layer.int_args.push_back(cv.i);
+                    else if (cv.kind == ConstVal::Kind::Float) bc_layer.float_args.push_back(cv.f);
+                    else throw std::runtime_error("BytecodeCompiler: model layer '" + layer.name +
+                                                  "' arguments must be compile-time numeric values");
+                }
+                bc_model.layers.push_back(std::move(bc_layer));
+            }
+            uint32_t model_index = static_cast<uint32_t>(prog.models.size());
+            prog.models.push_back(std::move(bc_model));
+            emit(OpCode::MODEL_DECL, prog.add_name(model->name), model_index, line);
         } else if (dynamic_cast<const ImportStmt*>(s)) {
             // Imports are resolved in ModuleGraph
         } else {

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -31,6 +32,23 @@ std::string unquote(const std::string& s) {
     return t;
 }
 
+std::string quote_toml(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t') {
+            if (c == '\\') out += "\\\\";
+            else if (c == '"') out += "\\\"";
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else out += "\\t";
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 bool is_safe_pkg_name(const std::string& name) {
     if (name.empty()) return false;
     for (char c : name) {
@@ -48,7 +66,14 @@ SemVer SemVer::parse(const std::string& s) {
     std::vector<int> nums;
     while (std::getline(iss, part, '.')) {
         if (part.empty()) throw std::runtime_error("Invalid SemVer: " + s);
-        nums.push_back(std::stoi(part));
+        if (part.find_first_not_of("0123456789") != std::string::npos) {
+            throw std::runtime_error("Invalid SemVer: " + s);
+        }
+        long long value = std::stoll(part);
+        if (value < 0 || value > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("Invalid SemVer: " + s);
+        }
+        nums.push_back(static_cast<int>(value));
     }
     if (nums.size() != 3) throw std::runtime_error("SemVer must have 3 components (major.minor.patch): " + s);
     return SemVer{nums[0], nums[1], nums[2]};
@@ -140,12 +165,12 @@ void PackageManager::write_manifest(const Manifest& m) const {
     std::ofstream out(toml_path(), std::ios::trunc);
     if (!out) throw std::runtime_error("Failed to write rex.toml");
     out << "[package]\n";
-    out << "name = \"" << m.name << "\"\n";
-    out << "version = \"" << m.version << "\"\n";
-    if (!m.registry.empty()) out << "registry = \"" << m.registry << "\"\n";
+    out << "name = \"" << quote_toml(m.name) << "\"\n";
+    out << "version = \"" << quote_toml(m.version) << "\"\n";
+    if (!m.registry.empty()) out << "registry = \"" << quote_toml(m.registry) << "\"\n";
     out << "\n[dependencies]\n";
     for (const auto& [k, v] : m.deps) {
-        out << k << " = \"" << v << "\"\n";
+        out << quote_toml(k) << " = \"" << quote_toml(v) << "\"\n";
     }
 }
 
@@ -246,8 +271,15 @@ std::map<std::string, std::vector<RegistryPackageVersion>> PackageManager::load_
             if (vo.count("sha256") && vo.at("sha256").is_string()) rpv.sha256 = std::get<std::string>(vo.at("sha256").data);
             if (vo.count("source") && vo.at("source").is_string()) {
                 std::string sp = std::get<std::string>(vo.at("source").data);
-                if (sp.rfind("http://", 0) != 0 && sp.rfind("https://", 0) != 0 && fs::path(sp).is_relative()) {
-                    sp = (fs::path(reg_src) / sp).string();
+                if (sp.rfind("http://", 0) != 0 && sp.rfind("https://", 0) != 0) {
+                    if (reg_src.rfind("http://", 0) == 0 || reg_src.rfind("https://", 0) == 0) {
+                        std::string base = reg_src;
+                        if (!base.empty() && base.back() != '/') base = base.substr(0, base.rfind('/') + 1);
+                        sp = (!sp.empty() && sp[0] == '/') ? reg_src.substr(0, reg_src.find('/', reg_src.find("://") + 3)) + sp
+                                          : base + sp;
+                    } else if (fs::path(sp).is_relative()) {
+                        sp = (fs::path(reg_src) / sp).string();
+                    }
                 }
                 rpv.source_path = sp;
             }

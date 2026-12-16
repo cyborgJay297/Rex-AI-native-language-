@@ -254,7 +254,14 @@ int cmd_lsp() {
     while (std::getline(std::cin, header)) {
         if (!header.empty() && header.back() == '\r') header.pop_back();
         if (header.rfind("Content-Length:", 0) != 0) continue;
-        size_t len = std::stoull(header.substr(15));
+        size_t len = 0;
+        try {
+            unsigned long long parsed = std::stoull(header.substr(15));
+            if (parsed > 16u * 1024u * 1024u) break;
+            len = static_cast<size_t>(parsed);
+        } catch (const std::exception&) {
+            break;
+        }
         std::string blank;
         std::getline(std::cin, blank);
         std::string body(len, '\0');
@@ -295,16 +302,36 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
     if (compile_frontend(path, diags, graph, true) != 0) return 1;
 
     rex::BytecodeCompiler bc_comp;
-    rex::BytecodeProgram prog = bc_comp.compile_graph(graph);
+    rex::BytecodeProgram prog;
+    try {
+        prog = bc_comp.compile_graph(graph);
+    } catch (const std::exception& ex) {
+        std::cerr << "bytecode error: " << ex.what() << "\n";
+        return 1;
+    }
     std::string verr;
     if (!rex::validate_bytecode(prog, verr)) {
         std::cerr << "bytecode error: " << verr << "\n";
         return 1;
     }
 
-    fs::path tmp_rexc = fs::temp_directory_path() / "rex_build_prog.rexc";
-    fs::path tmp_cpp = fs::temp_directory_path() / "rex_build_stub.cpp";
-    rex::save_rexc(prog, tmp_rexc.string());
+    std::string build_id = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    fs::path tmp_dir = fs::temp_directory_path() / ("rex_build_" + build_id);
+    std::error_code tmp_ec;
+    fs::create_directories(tmp_dir, tmp_ec);
+    if (tmp_ec) {
+        std::cerr << "error: cannot create temporary build directory: " << tmp_ec.message() << "\n";
+        return 1;
+    }
+    fs::path tmp_rexc = tmp_dir / "rex_build_prog.rexc";
+    fs::path tmp_cpp = tmp_dir / "rex_build_stub.cpp";
+    try {
+        rex::save_rexc(prog, tmp_rexc.string());
+    } catch (const std::exception& ex) {
+        std::cerr << "error: cannot save temporary bytecode: " << ex.what() << "\n";
+        fs::remove_all(tmp_dir);
+        return 1;
+    }
 
     std::ifstream rf(tmp_rexc, std::ios::binary);
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
@@ -314,9 +341,11 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
         std::ofstream stub(tmp_cpp);
         stub << "#include \"vm/bytecode.hpp\"\n"
              << "#include \"vm/vm.hpp\"\n"
+             << "#include <chrono>\n"
              << "#include <filesystem>\n"
              << "#include <fstream>\n"
              << "#include <iostream>\n"
+             << "#include <string>\n"
              << "static const unsigned char REX_EMBED_BYTES[] = {";
         for (size_t i = 0; i < bytes.size(); ++i) {
             if (i > 0) stub << ",";
@@ -324,7 +353,8 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
         }
         stub << "};\n"
              << "int main() {\n"
-             << "  auto p = std::filesystem::temp_directory_path() / \"rex_embedded_run.rexc\";\n"
+             << "  auto build_stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());\n"
+             << "  auto p = std::filesystem::temp_directory_path() / (\"rex_embedded_run_\" + build_stamp + \".rexc\");\n"
              << "  { std::ofstream f(p, std::ios::binary); f.write(reinterpret_cast<const char*>(REX_EMBED_BYTES), sizeof(REX_EMBED_BYTES)); }\n"
              << "  auto prog = rex::load_rexc(p.string());\n"
              << "  std::filesystem::remove(p);\n"
@@ -352,24 +382,49 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
     // ---------------------------------------------------------------------
     std::vector<std::string> argv = rex::platform::executable_candidates("g++");
     argv = {argv.front()};
-    argv.insert(argv.end(), {"-std=c++20", "-O2", "-Isrc", tmp_cpp.string()});
+    fs::path source_include = fs::absolute("src");
+    fs::path self_exe = rex::platform::executable_path();
+    if (!self_exe.empty()) {
+        fs::path exe_source = self_exe.parent_path().parent_path() / "src";
+        if (fs::is_directory(exe_source)) source_include = exe_source;
+    }
+    argv.insert(argv.end(), {"-std=c++20", "-O2", "-I" + source_include.string(), tmp_cpp.string()});
 
-    // Expand the object-file groups ourselves instead of relying on the shell.
-    // If the build tree is absent we fail with an actionable message rather than
-    // letting the linker emit a wall of undefined references.
+    // Prefer the CMake static core; retain the legacy object layout as a
+    // fallback for Makefile builds.
     size_t objs_added = 0;
-    for (const char* group : {"frontend", "platform", "runtime", "vm", "pkg"}) {
-        fs::path dir = fs::path("build") / group;
+    bool linked_core_library = false;
+    std::vector<fs::path> core_candidates = {
+             fs::path("build-cmake") / "librex_core.a",
+             fs::path("build") / "librex_core.a",
+             fs::path("build-cmake") / "rex_core.lib",
+             fs::path("build") / "rex_core.lib"};
+    if (!self_exe.empty()) {
+        core_candidates.insert(core_candidates.begin(), self_exe.parent_path() / "librex_core.a");
+        core_candidates.insert(core_candidates.begin(), self_exe.parent_path() / "rex_core.lib");
+    }
+    for (const fs::path& candidate : core_candidates) {
         std::error_code ec;
-        if (!fs::is_directory(dir, ec)) continue;
-        std::vector<std::string> found;
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".o") {
-                found.push_back(entry.path().string());
-            }
+        if (fs::is_regular_file(candidate, ec)) {
+            argv.push_back(candidate.string());
+            linked_core_library = true;
+            break;
         }
-        std::sort(found.begin(), found.end());
-        for (const auto& f : found) { argv.push_back(f); ++objs_added; }
+    }
+    if (!linked_core_library) {
+        for (const char* group : {"frontend", "platform", "runtime", "vm", "pkg"}) {
+            fs::path dir = fs::path("build") / group;
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) continue;
+            std::vector<std::string> found;
+            for (const auto& entry : fs::directory_iterator(dir, ec)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".o") {
+                    found.push_back(entry.path().string());
+                }
+            }
+            std::sort(found.begin(), found.end());
+            for (const auto& f : found) { argv.push_back(f); ++objs_added; }
+        }
     }
 
     argv.insert(argv.end(), {"-o", out_bin, "-lssl", "-lcrypto"});
@@ -380,19 +435,18 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
     }
 
     rex::platform::ProcessResult rc;
-    if (objs_added == 0) {
+    if (!linked_core_library && objs_added == 0) {
         rc.error = "no object files found under build/{frontend,platform,runtime,vm,pkg}";
     } else {
         rc = rex::platform::run_process(argv);
     }
 
-    fs::remove(tmp_rexc);
-    fs::remove(tmp_cpp);
+    fs::remove_all(tmp_dir);
     if (!rc.started || !rc.exited || rc.exit_code != 0) {
         std::cerr << "error: native build failed";
         if (!rc.error.empty()) std::cerr << ": " << rc.error;
         std::cerr << "\n";
-        if (objs_added == 0) {
+        if (!linked_core_library && objs_added == 0) {
             std::cerr << "  hint: build the runtime objects first (cmake --build build-cmake), "
                          "or use 'rex compile' to produce a .rexc\n";
         }

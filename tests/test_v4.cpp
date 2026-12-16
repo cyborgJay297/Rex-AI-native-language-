@@ -268,8 +268,8 @@ void run_v4_tests(int& passed, int& failed) {
             "  if n <= 0 { return 0 }\n"
             "  return 1 + down(n - 1)\n"
             "}\n"
-            "print(down(300))\n");
-        check(fine.ok && fine.stdout_text == "300\n",
+            "print(down(50))\n");
+        check(fine.ok && fine.stdout_text == "50\n",
               "v4.1.0 P1.4: legitimate recursion inside the limit still works");
     }
 
@@ -363,6 +363,16 @@ void run_v4_tests(int& passed, int& failed) {
 
         fs::remove(tmp);
         fs::remove(rexc_path);
+    }
+
+    // 3b. MODEL_DECL VM support and bytecode round-trip
+    {
+        auto model_vm = run_rex_v4(
+            "model Net { layers { dense(2, 3) relu() dropout(0.25) } }\n"
+            "print(Net)\n",
+            true);
+        check(model_vm.ok && model_vm.stdout_text.find("model Net(3 layers") == 0,
+              "v4.1.0: BytecodeVM executes model declarations");
     }
 
     // 4. CLI: rex compile, rex build (native binary!), rex lint, rex lsp
