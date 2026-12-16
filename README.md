@@ -1,12 +1,18 @@
 
 
-# REX Programming Language (v4.1.0)
+# REX Programming Language (v4.1.1)
 
 > **Status:** Early-stage, single-maintainer research language; not production-ready. The compiler, VM, tensor stack, and tests are implemented. GPU compute, full LSP support, and a remote package registry are partial or planned. See [the capability status](docs/status.md).
 
 **REX** (`.rex`) is an AI-native programming language, optimizing bytecode compiler, stack VM, tensor engine, deep learning framework, and package ecosystem implemented in **C++20**. Python is not required to build or run REX; the optional local HTTP/HTTPS integration tests use Python when available.
 
 **License:** Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for third-party and dataset attributions.
+
+## v4.1.1 maintenance release
+
+This patch release focuses on correctness and robustness across the CLI,
+compiler, bytecode VM, tensors/autograd, and runtime input handling. See the
+[changelog](CHANGELOG.md) for details.
 
 ## Features in v4.1.0
 - **Compiler & Execution:** Lexer, recursive-descent parser, module loader, static semantic analyzer (`const`, `let`, `var`, types, mutability), tree-walk interpreter, optimizing bytecode compiler (constant folding + dead-code elimination), `.rexc` binary format with FNV-1a checksums, stack `BytecodeVM`, interactive debugger (`rex debug`), and native executable builder (`rex build`).
@@ -75,9 +81,9 @@ This is evidence that REX's data, training, evaluation, and model-persistence pa
 ## Release Downloads
 
 The [GitHub Releases page](https://github.com/cyborgJay297/Rex-AI-native-language-/releases)
-currently has the Windows x64 installer for v4.1.0. Future matching
-`v<version>` releases are configured to include Linux/macOS tar archives as
-well. Those archives are unsigned and not yet tested across a broad range of
-distributions or hardware; consult each release's notes and use
+contains versioned binaries. Matching `v<version>` releases include a Windows
+x64 installer and Linux/macOS tar archives. Those archives are unsigned and
+not yet tested across a broad range of distributions or hardware; consult each
+release's notes and use
 [`docs/getting_started.md`](docs/getting_started.md) to build from source if an
 artifact is incompatible.

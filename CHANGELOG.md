@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.1.1] - 2026-12-16
+### Fixed
+- Hardened integer arithmetic, numeric literal parsing, parser depth limits, and CLI path handling.
+- Corrected bytecode VM scoping, comparison errors, and call-frame limits.
+- Restored tensor/autograd gradients through views, reductions, concatenation, stacking, and related operations.
+- Hardened HTTP response framing and chunk decoding, WAV bounds, JSON serialization cycles, and dataset/tensor argument validation.
+- Improved portable native builds and added regression coverage for the reported fixes.
+
 ## [4.0.0] - 2026-12-15
 ### Added
 - **Language & Error Handling:** `const` declarations enforced by `sema`, `Result`/`Option` constructors and helpers (`ok`, `err`, `some`, `none`, `is_ok`, `is_err`, `is_some`, `is_none`, `unwrap`, `unwrap_or`).
