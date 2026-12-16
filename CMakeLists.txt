@@ -176,6 +176,9 @@ endif()
 # -----------------------------------------------------------------------------
 add_executable(rex src/cli/main.cpp)
 target_link_libraries(rex PRIVATE rex_core)
+target_compile_definitions(rex PRIVATE
+  "REX_OPENSSL_SSL_LINKER_FILE=\"$<TARGET_LINKER_FILE:OpenSSL::SSL>\""
+  "REX_OPENSSL_CRYPTO_LINKER_FILE=\"$<TARGET_LINKER_FILE:OpenSSL::Crypto>\"")
 
 if(REX_BUILD_TESTS)
   add_executable(rex_tests tests/test_main.cpp tests/test_v2.cpp tests/test_v4.cpp)

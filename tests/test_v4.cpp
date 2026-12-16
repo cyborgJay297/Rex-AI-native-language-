@@ -540,6 +540,12 @@ void run_v4_tests(int& passed, int& failed) {
             layer_norm_output = rex::tensor_layer_norm(grad_x);
         }
         check(layer_norm_output.expired(), "autograd: layer_norm output releases without a reference cycle");
+
+        auto function_call = run_rex_v4(
+            "fn add_one(x: i64) -> i64 { return x + 1 }\n"
+            "print(add_one(41))\n");
+        check(function_call.ok && function_call.stdout_text == "42\n",
+              "interpreter: function calls retain their lexical environment without ownership cycles");
     }
 
     // 8. Deep Learning v4: MHA, TransformerBlock, LSTM, GRU, EarlyStopping, Distributed AllReduce

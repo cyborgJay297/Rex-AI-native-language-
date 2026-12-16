@@ -427,7 +427,12 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
         }
     }
 
-    argv.insert(argv.end(), {"-o", out_bin, "-lssl", "-lcrypto"});
+    argv.insert(argv.end(), {"-o", out_bin});
+#if defined(REX_OPENSSL_SSL_LINKER_FILE) && defined(REX_OPENSSL_CRYPTO_LINKER_FILE)
+    argv.insert(argv.end(), {REX_OPENSSL_SSL_LINKER_FILE, REX_OPENSSL_CRYPTO_LINKER_FILE});
+#else
+    argv.insert(argv.end(), {"-lssl", "-lcrypto"});
+#endif
     if (rex::platform::os_info().kind == rex::platform::OsKind::Windows) {
         argv.insert(argv.end(), {"-lws2_32", "-lshell32", "-ladvapi32", "-static-libgcc", "-static-libstdc++"});
     } else {
