@@ -527,6 +527,11 @@ void run_v4_tests(int& passed, int& failed) {
         }
         check(unary_output.expired(), "autograd: unary output releases without a reference cycle");
 
+        auto unary_x = rex::Tensor::from_flat({2}, {1.0, 2.0}, rex::DType::F64, true);
+        rex::tensor_backward(rex::tensor_sum(rex::tensor_exp(unary_x)));
+        check(std::fabs(unary_x->grad_get_flat(0) - std::exp(1.0)) < 1e-6,
+              "autograd: unary backward still uses its output");
+
         std::weak_ptr<rex::Tensor> softmax_output;
         {
             auto grad_x = rex::Tensor::from_flat({1, 2}, {1.0, 2.0}, rex::DType::F64, true);
@@ -534,12 +539,22 @@ void run_v4_tests(int& passed, int& failed) {
         }
         check(softmax_output.expired(), "autograd: softmax output releases without a reference cycle");
 
+        auto softmax_x = rex::Tensor::from_flat({1, 2}, {1.0, 2.0}, rex::DType::F64, true);
+        rex::tensor_backward(rex::tensor_sum(rex::tensor_softmax(softmax_x)));
+        check(std::isfinite(softmax_x->grad_get_flat(0)) && std::isfinite(softmax_x->grad_get_flat(1)),
+              "autograd: softmax backward still uses its output");
+
         std::weak_ptr<rex::Tensor> layer_norm_output;
         {
             auto grad_x = rex::Tensor::from_flat({1, 2}, {1.0, 2.0}, rex::DType::F64, true);
             layer_norm_output = rex::tensor_layer_norm(grad_x);
         }
         check(layer_norm_output.expired(), "autograd: layer_norm output releases without a reference cycle");
+
+        auto layer_norm_x = rex::Tensor::from_flat({1, 2}, {1.0, 2.0}, rex::DType::F64, true);
+        rex::tensor_backward(rex::tensor_sum(rex::tensor_layer_norm(layer_norm_x)));
+        check(std::isfinite(layer_norm_x->grad_get_flat(0)) && std::isfinite(layer_norm_x->grad_get_flat(1)),
+              "autograd: layer_norm backward still uses its output");
 
         auto function_call = run_rex_v4(
             "fn add_one(x: i64) -> i64 { return x + 1 }\n"
