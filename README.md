@@ -26,6 +26,9 @@ ctest --test-dir build-cmake --output-on-failure
 
 The CTest suite includes unit/integration tests and 10,000 deterministic fuzz inputs across five parser, bytecode, binary-loader, and manifest targets. Build with `-DREX_WERROR=ON` to treat compiler warnings as errors. Benchmarks are built by default as `build-cmake/rex_bench`.
 
+GitHub Actions runs this warning-as-error build and test suite on Windows and
+Ubuntu for every branch push and for pull requests targeting `main`.
+
 ## Quick CLI Usage
 
 Run these commands from the repository root. On Windows, use `build-cmake\rex.exe` in place of `build-cmake/rex`.
