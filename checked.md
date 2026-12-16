@@ -25,6 +25,9 @@ Verified on Windows x86_64 with MSYS2 UCRT64 GCC 16.2.0, CMake/Ninja, C++20, Ope
 - Updated native builds to prefer CMake `librex_core.a` and use absolute source/include paths, retaining object-layout fallback.
 - Removed the redundant Windows `#pragma comment(lib, "ws2_32.lib")` warning.
 - Registered the fuzz executable with CTest.
+- Replaced autograd callbacks' strong captures of their own outputs with weak references, preventing self-owning cycles in unary operations, softmax, and layer normalization.
+- Broke function-binding ownership cycles by weakly retaining a function's own defining environment and restoring it when the function is read.
+- Updated CMake-built native executables to link the exact OpenSSL linker files found by CMake, fixing native builds on systems where OpenSSL is outside the default linker search path.
 
 ## Unfinished Code and Remaining Boundaries
 
@@ -41,6 +44,7 @@ These are verified implementation boundaries, not claims that the incomplete fea
 - Added a focused BytecodeVM model-declaration regression.
 - Updated the recursion regression to cover a safe in-limit call and reject deeper calls.
 - Added fuzz suite registration in CTest.
+- Added autograd output-lifetime and backward regressions for unary operations, softmax, and layer normalization, plus a function-call regression for weakly stored lexical closures.
 - Verified the native-build integration test under CMake.
 - Verified warning-clean compilation with `REX_WERROR=ON`.
 - Added Windows installer packaging through CPack/NSIS and a tag-triggered GitHub release workflow.
@@ -55,7 +59,8 @@ These are verified implementation boundaries, not claims that the incomplete fea
 - `rex_unit_suite`: passed.
 - `rex_fuzz_suite`: passed, 10,000 deterministic fuzz inputs.
 - CTest result: 2/2 tests passed.
-- Latest local Windows CTest rerun: 2/2 passed in 88.19 seconds (`rex_unit_suite`: 23.89 s; `rex_fuzz_suite`: 64.17 s).
+- Earlier local Windows CTest rerun: 2/2 passed in 88.19 seconds (`rex_unit_suite`: 23.89 s; `rex_fuzz_suite`: 64.17 s).
+- Final local Windows CTest run after the autograd and closure regressions: 2/2 passed in 102.86 seconds (`rex_unit_suite`: 27.40 s; `rex_fuzz_suite`: 75.42 s).
 - Timed fuzz CLI check: `rex_fuzz --duration-seconds 5` completed 739,753 deterministic rounds across all five targets; invalid duration input returned the expected usage error.
 - Default fuzz CLI check: completed 10,000 deterministic rounds across all five targets.
 - Build configuration confirmed `REX_WERROR=ON`; the latest build was up to date.
@@ -94,7 +99,7 @@ These are verified implementation boundaries, not claims that the incomplete fea
 ### Continuous integration status
 
 - The Windows and Ubuntu CI workflow was merged to `main` through PR #2; both hosted jobs passed. The Ubuntu run exposed two POSIX compilation/linkage errors, which were fixed before merge.
-- The current CI extension adds macOS, ASan/UBSan, and a timed fuzz job. Its hosted results must be checked before claiming those configurations passed.
+- Hosted CI for commit `2621ca1` passed on Ubuntu, macOS, and Windows; the ASan/UBSan job and 60-second fuzz job also passed. [CI run](https://github.com/cyborgJay297/Rex-AI-native-language-/actions/runs/49755579370).
 - Multi-platform Linux/macOS release archives are configured in `.github/workflows/release.yml`; they have not yet been published or broadly tested on clean machines.
 
 ## Evidence Limits
