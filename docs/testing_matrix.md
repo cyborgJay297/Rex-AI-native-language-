@@ -1,13 +1,45 @@
 # REX Testing, Fuzzing & Hardware Matrix
 
-> The host and assertion counts below are a historical v4.0.0 Linux snapshot.
-> Newer Windows and hosted CI evidence is recorded in [`checked.md`](../checked.md).
+## Current Baseline (`v4.1.1` + Phase 1 on `Unreleased`)
 
-## Automated Test Suite (`make test`)
+- **Automated Test Suite (`rex_tests`):** 238 checks (`tests/test_main.cpp`,
+  `tests/test_v2.cpp`, `tests/test_v4.cpp`) covering frontend, interpreter,
+  `.rexc` v1–v3 bytecode VM, parity, Bacon-Rajan cycle collector, VM fuel limits
+  (`--max-steps`), dynamic `model` layer args, ONNX/REXD/PPM/WAV/WS hardening,
+  concurrency, package manager, and standalone `rex build`.
+- **Example Suite (`examples/run_all.sh`):** 28 `.rex` files (3 check-only
+  library modules + 24 exact `rex run` ↔ `rex vm` stdout matches + 1 exit-status
+  match for `cnn_and_schedulers.rex`).
+- **Fuzzing Suite (`rex_fuzz`):** 12,000 default deterministic rounds across 6
+  targets (or `--duration-seconds N`, `5..3600`):
+  1. Lexer + Parser (`Lexer::tokenize`, `Parser::parse`)
+  2. JSON Parser (`JsonValue::parse`)
+  3. Bytecode Validator + bounded-fuel VM execution (`validate_bytecode` + `BytecodeVM::execute` with `set_max_instructions`, opcodes `0..63`)
+  4. Binary Loaders (`load_rexc_from_memory`, `load_model_binary`)
+  5. Package Manifest Parser (`PackageManager` `rex.toml`)
+  6. ONNX Protobuf, REXD, PPM, WAV & JSONL loaders
+- **Hosted CI (`.github/workflows/ci.yml`):** 6 jobs on every PR/push (`-DREX_WERROR=ON` on Linux/macOS/Windows):
+  - `ubuntu-latest` (Release, `ctest` + `examples/run_all.sh`)
+  - `macos-latest` (Release, `ctest` + `examples/run_all.sh`)
+  - `windows-latest` (MSYS2 UCRT64, `ctest` + `examples/run_all.sh`)
+  - `AddressSanitizer and UndefinedBehaviorSanitizer` (Linux, `ctest` + `examples/run_all.sh`)
+  - `ThreadSanitizer` (Linux, `ctest`)
+  - `Timed fuzz run (60 seconds)` (`rex_fuzz --duration-seconds 60`)
+- **GPU & ARM64 Hardware:** Hosted CI runners are CPU-only (`CUDA`, `ROCm`, `Vulkan`, `SYCL`, `OpenCL` compute backends remain **NOT RUN** in CI).
+
+---
+
+## Historical v4.0.0 Linux Snapshot
+
+> The host and assertion counts below are preserved as a historical v4.0.0 Linux
+> snapshot. Newer Windows and hosted CI evidence is also recorded in
+> [`checked.md`](../checked.md).
+
+### Automated Test Suite (`make test`)
 - **Total:** 137 assertions (`tests/test_main.cpp` + `tests/test_v2.cpp` + `tests/test_v4.cpp`)
 - **Status:** 137 passed, 0 failed (verified on `Linux x86_64`, `g++ 12.2.0`, `-std=c++20 -Wall -Wextra -Wpedantic -O2`, 0 warnings).
 
-## Fuzzing Suite (`make fuzz`)
+### Fuzzing Suite (`make fuzz`)
 - **Total:** 10,000 deterministic mutated inputs (`tests/fuzz_v4.cpp`, seed `0x524558343030`) across 5 targets (2,000 each):
   1. Lexer + Parser (`Lexer::tokenize`, `Parser::parse`)
   2. JSON Parser (`JsonValue::parse`)
@@ -16,7 +48,7 @@
   5. Package Manifest Parser (`PackageManager` `rex.toml`)
 - **Status:** 0 crashes, 0 hangs.
 
-## Hardware & Platform Matrix
+### Hardware & Platform Matrix
 | Target / Backend | Build / Runtime Status on Reference Host | Test Status |
 | :--- | :--- | :--- |
 | Linux `x86_64` CPU (`Generic`, `SSE2`, `AVX2`, `AVX-512F`) | Active (`Intel Xeon Platinum 8481C`, 2 vCPUs) | **PASSED** (137/137 tests + benchmarks) |

@@ -7,6 +7,7 @@
 #include "runtime/json.hpp"
 #include "runtime/persist.hpp"
 #include "vm/bytecode.hpp"
+#include "vm/vm.hpp"
 
 #include <array>
 #include <charconv>
@@ -17,6 +18,7 @@
 #include <iostream>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -122,22 +124,52 @@ int main(int argc, char** argv) {
         ++completed[1];
     }
 
-    // 3. Fuzz Bytecode validator (random opcodes, operands, jumps, strings)
+    // 3. Fuzz Bytecode validator + bounded-fuel VM execution
     const auto bytecode_deadline = phase_deadline();
     for (std::uint64_t i = 0; should_continue(i, bytecode_deadline); ++i) {
         rex::BytecodeProgram bc;
-        size_t n_ops = rng() % 32;
+        bc.version = 3;
+        const bool with_pool = (i & 1u) != 0;
+        if (with_pool) {
+            bc.add_const_int(0);
+            bc.add_const_int(1);
+            bc.add_name("x");
+        }
+        size_t n_ops = with_pool ? (1 + (rng() % 16)) : (rng() % 32);
+        bool has_back_edge = false;
+        bool has_container_make = false;
         for (size_t k = 0; k < n_ops; ++k) {
             rex::BcInstruction ins;
             ins.op = static_cast<rex::OpCode>(rng() % 64);
-            ins.a = static_cast<uint32_t>(rng() % 16);
-            ins.b = static_cast<uint32_t>(rng() % 16);
+            if (with_pool && n_ops > 0 &&
+                (ins.op == rex::OpCode::JUMP || ins.op == rex::OpCode::JUMP_IF_FALSE || ins.op == rex::OpCode::TRY_BEGIN)) {
+                ins.a = static_cast<uint32_t>(rng() % n_ops);
+            } else {
+                ins.a = static_cast<uint32_t>(rng() % (with_pool ? 4 : 16));
+            }
+            ins.b = static_cast<uint32_t>(rng() % (with_pool ? 4 : 16));
             ins.line = static_cast<int32_t>(rng() % 100);
+            if ((ins.op == rex::OpCode::JUMP || ins.op == rex::OpCode::JUMP_IF_FALSE || ins.op == rex::OpCode::TRY_BEGIN) &&
+                ins.a <= k) {
+                has_back_edge = true;
+            }
+            if (ins.op == rex::OpCode::MAKE_ARRAY || ins.op == rex::OpCode::MAKE_MAP ||
+                ins.op == rex::OpCode::MAKE_STRUCT || ins.op == rex::OpCode::MAKE_MODULE) {
+                has_container_make = true;
+            }
             bc.code.push_back(ins);
         }
         std::string err;
-        bool ok = rex::validate_bytecode(bc, err);
-        (void)ok;
+        if (rex::validate_bytecode(bc, err)) {
+            std::ostringstream sink;
+            rex::BytecodeVM vm(sink);
+            // Keep fuel tight when loops and container constructors co-occur so
+            // repeated doubling cannot create an exponential DAG during to_string().
+            vm.set_max_instructions((has_back_edge && has_container_make) ? 16 : 256);
+            try {
+                (void)vm.execute(bc);
+            } catch (const std::exception&) {}
+        }
         ++completed[2];
     }
 

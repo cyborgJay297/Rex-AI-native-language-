@@ -175,9 +175,10 @@ This demonstrates that REX's data, training, evaluation, and model-persistence p
 | [`docs/onnx_compatibility.md`](docs/onnx_compatibility.md) | Export/import operator table and ONNX limitations |
 | [`docs/status.md`](docs/status.md) | Implemented, partial, and planned capabilities |
 | [`docs/roadmap.md`](docs/roadmap.md) | Phased production-readiness roadmap and milestones |
+| [`docs/stability.md`](docs/stability.md) | Stability, `.rexc`/`.rexm` compatibility, and deprecation policy |
 | [`docs/gpu_and_dependencies.md`](docs/gpu_and_dependencies.md) | Optional CUDA/Vulkan builds and backend probing |
 | [`docs/architecture.md`](docs/architecture.md) | High-level compiler and runtime architecture |
-| [`docs/testing_matrix.md`](docs/testing_matrix.md) | Historical testing matrix snapshot |
+| [`docs/testing_matrix.md`](docs/testing_matrix.md) | Current test/CI baseline and historical v4.0.0 snapshot |
 | [`docs/migration_v2_to_v4.md`](docs/migration_v2_to_v4.md) | Upgrading from v2.0.0 to v4.x |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history and unreleased changes |
 | [`NOTICE`](NOTICE) | Third-party and dataset attribution notices |

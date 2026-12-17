@@ -63,7 +63,8 @@ enum class OpCode : uint8_t {
     TRY_END,        // pop top exception handler
     THROW,          // pops value, throws value.to_string()
     DATASET_DECL,   // u32 dataset_name_idx, u32 prop_count (pops key/val pairs)
-    TRAIN           // u32 config_count (pops cfg pairs, ds_name, model_name, ds, model)
+    TRAIN,          // u32 config_count (pops cfg pairs, ds_name, model_name, ds, model)
+    BUILD_MODEL     // u32 model_name_idx, u32 layer_count (pops layer_name/args_array pairs)
 };
 
 const char* opcode_name(OpCode op);

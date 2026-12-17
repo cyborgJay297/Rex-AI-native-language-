@@ -58,6 +58,7 @@ const char* opcode_name(OpCode op) {
         case OpCode::THROW: return "THROW";
         case OpCode::DATASET_DECL: return "DATASET_DECL";
         case OpCode::TRAIN: return "TRAIN";
+        case OpCode::BUILD_MODEL: return "BUILD_MODEL";
         case OpCode::HALT: return "HALT";
     }
     return "UNKNOWN";
@@ -118,6 +119,7 @@ bool validate_bytecode(const BytecodeProgram& prog, std::string& out_error) {
             case OpCode::MAKE_ENUM:
             case OpCode::MAKE_MODULE:
             case OpCode::DATASET_DECL:
+            case OpCode::BUILD_MODEL:
                 if (ins.a >= prog.names.size()) {
                     out_error = "Invalid name index at ip=" + std::to_string(ip);
                     return false;
@@ -148,7 +150,7 @@ bool validate_bytecode(const BytecodeProgram& prog, std::string& out_error) {
                 }
                 break;
             default:
-                if (static_cast<uint8_t>(ins.op) > static_cast<uint8_t>(OpCode::TRAIN)) {
+                if (static_cast<uint8_t>(ins.op) > static_cast<uint8_t>(OpCode::BUILD_MODEL)) {
                     out_error = "Unknown opcode at ip=" + std::to_string(ip);
                     return false;
                 }

@@ -43,10 +43,10 @@ void print_usage() {
               << "Usage:\n"
               << "  rex run [--max-depth N] <file.rex>             Compile, type-check, and execute (default depth "
               << rex::Interpreter::kDefaultMaxCallDepth << ", max " << rex::Interpreter::kMaxCallDepth << ")\n"
-              << "  rex vm [--max-depth N] <file.rex|file.rexc>    Execute on the Bytecode Virtual Machine\n"
+              << "  rex vm [--max-depth N] [--max-steps N] <file>  Execute on the Bytecode Virtual Machine\n"
               << "  rex compile <file.rex> [out]                   Compile & validate optimized .rexc bytecode\n"
               << "  rex build <file.rex> [out]                     Build a standalone native executable (honours REX_CXX)\n"
-              << "  rex debug [--max-depth N] <file.rex>           Launch interactive step-debugger on Bytecode VM\n"
+              << "  rex debug [--max-depth N] [--max-steps N] <f>  Launch interactive step-debugger on Bytecode VM\n"
               << "  rex check <file.rex>                           Check syntax, imports, and types without running\n"
               << "  rex lint <file.rex>                            Run static lint & style diagnostics\n"
               << "  rex ast <file.rex>                             Print the parsed Abstract Syntax Tree\n"
@@ -73,7 +73,9 @@ int parse_exec_args(int argc,
                     const std::string& cmd,
                     std::string& out_path,
                     std::optional<uint32_t>& out_max_depth,
-                    bool allow_max_depth) {
+                    bool allow_max_depth,
+                    std::optional<size_t>* out_max_steps = nullptr,
+                    bool allow_max_steps = false) {
     for (int a = 2; a < argc; ++a) {
         std::string arg = argv[a];
         if (allow_max_depth && (arg == "--max-depth" || arg.rfind("--max-depth=", 0) == 0)) {
@@ -97,6 +99,27 @@ int parse_exec_args(int argc,
                 return 2;
             }
             out_max_depth = d;
+            continue;
+        }
+        if (allow_max_steps && out_max_steps &&
+            (arg == "--max-steps" || arg.rfind("--max-steps=", 0) == 0)) {
+            std::string val;
+            if (arg.rfind("--max-steps=", 0) == 0) {
+                val = arg.substr(std::string("--max-steps=").size());
+            } else {
+                if (a + 1 >= argc) {
+                    std::cerr << "error: --max-steps requires a positive integer argument\n";
+                    return 2;
+                }
+                val = argv[++a];
+            }
+            size_t s = 0;
+            const auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), s);
+            if (val.empty() || ec != std::errc{} || end != val.data() + val.size() || s == 0) {
+                std::cerr << "error: --max-steps expects a positive integer, got '" << val << "'\n";
+                return 2;
+            }
+            *out_max_steps = s;
             continue;
         }
         if (out_path.empty()) {
@@ -751,7 +774,8 @@ int main(int argc, char** argv) {
     if (cmd == "vm" || cmd == "debug") {
         std::string path;
         std::optional<uint32_t> max_depth;
-        if (int rc = parse_exec_args(argc, argv, cmd, path, max_depth, true); rc != 0) return rc;
+        std::optional<size_t> max_steps;
+        if (int rc = parse_exec_args(argc, argv, cmd, path, max_depth, true, &max_steps, true); rc != 0) return rc;
         // REX-v4.1.0 P1.3: error boundary.
         try {
             rex::BytecodeProgram prog;
@@ -771,6 +795,7 @@ int main(int argc, char** argv) {
             }
             rex::BytecodeVM vm(std::cout);
             if (max_depth) vm.set_max_call_depth(*max_depth);
+            if (max_steps) vm.set_max_instructions(*max_steps);
             if (cmd == "debug") vm.execute_debug(prog, std::cin, std::cout);
             else vm.execute(prog);
             return 0;

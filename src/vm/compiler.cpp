@@ -579,23 +579,16 @@ public:
                  static_cast<uint32_t>(en->variants.size()), line);
             emit(OpCode::DEFINE_VAR, prog.add_name(declare_name(en->name)), 0, line);
         } else if (auto* model = dynamic_cast<const ModelDecl*>(s)) {
-            BcModel bc_model;
-            bc_model.name = model->name;
             for (const auto& layer : model->layers) {
-                BcModelLayer bc_layer;
-                bc_layer.name = layer.name;
+                emit(OpCode::LOAD_CONST, prog.add_const_str(layer.name), 0, line);
                 for (const auto& arg : layer.args) {
-                    ConstVal cv = try_eval_const(arg.value.get());
-                    if (cv.kind == ConstVal::Kind::Int) bc_layer.int_args.push_back(cv.i);
-                    else if (cv.kind == ConstVal::Kind::Float) bc_layer.float_args.push_back(cv.f);
-                    else throw std::runtime_error("BytecodeCompiler: model layer '" + layer.name +
-                                                  "' arguments must be compile-time numeric values");
+                    compile_expr(arg.value.get());
                 }
-                bc_model.layers.push_back(std::move(bc_layer));
+                emit(OpCode::MAKE_ARRAY, static_cast<uint32_t>(layer.args.size()), 0, line);
             }
-            uint32_t model_index = static_cast<uint32_t>(prog.models.size());
-            prog.models.push_back(std::move(bc_model));
-            emit(OpCode::MODEL_DECL, prog.add_name(declare_name(model->name)), model_index, line);
+            emit(OpCode::BUILD_MODEL, prog.add_name(model->name),
+                 static_cast<uint32_t>(model->layers.size()), line);
+            emit(OpCode::DEFINE_VAR, prog.add_name(declare_name(model->name)), 0, line);
         } else if (auto* ds = dynamic_cast<const DatasetDecl*>(s)) {
             for (const auto& prop : ds->properties) {
                 emit(OpCode::LOAD_CONST, prog.add_const_str(prop.key), 0, line);

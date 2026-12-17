@@ -309,6 +309,10 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
             prev_exec_depth = frames.size();
         }
 
+        if (max_instructions_ > 0 && ins_count_ >= max_instructions_) {
+            throw RuntimeError("VM: instruction limit of " + std::to_string(max_instructions_) +
+                               " exceeded (see --max-steps)");
+        }
         ++ins_count_;
         try {
         switch (ins.op) {
@@ -702,39 +706,17 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                     throw RuntimeError("VM: invalid model declaration");
                 }
                 const BcModel& bc_model = prog.models[ins.b];
-                std::vector<Layer> layers;
-                layers.reserve(bc_model.layers.size());
+                std::vector<std::pair<std::string, std::vector<Value>>> layer_specs;
+                layer_specs.reserve(bc_model.layers.size());
                 for (const auto& bc_layer : bc_model.layers) {
-                    if (bc_layer.name == "dense" || bc_layer.name == "linear") {
-                        if (bc_layer.int_args.size() != 2) {
-                            throw RuntimeError("Model layer '" + bc_layer.name + "' requires (in_features, out_features)");
-                        }
-                        layers.push_back(Layer::make_linear(bc_layer.int_args[0], bc_layer.int_args[1]));
-                    } else if (bc_layer.name == "relu") {
-                        layers.push_back(Layer::make_activation(LayerKind::ReLU));
-                    } else if (bc_layer.name == "sigmoid") {
-                        layers.push_back(Layer::make_activation(LayerKind::Sigmoid));
-                    } else if (bc_layer.name == "tanh") {
-                        layers.push_back(Layer::make_activation(LayerKind::Tanh));
-                    } else if (bc_layer.name == "softmax") {
-                        layers.push_back(Layer::make_activation(LayerKind::Softmax));
-                    } else if (bc_layer.name == "gelu") {
-                        layers.push_back(Layer::make_activation(LayerKind::GELU));
-                    } else if (bc_layer.name == "silu") {
-                        layers.push_back(Layer::make_activation(LayerKind::SiLU));
-                    } else if (bc_layer.name == "dropout") {
-                        double p = bc_layer.float_args.empty() ? 0.5 : bc_layer.float_args[0];
-                        if (p < 0.0 || p > 1.0) throw RuntimeError("dropout probability must be in [0, 1]");
-                        layers.push_back(Layer::make_dropout(p));
-                    } else if (bc_layer.name == "batch_norm") {
-                        if (bc_layer.int_args.empty()) throw RuntimeError("batch_norm requires num_features");
-                        layers.push_back(Layer::make_batch_norm(bc_layer.int_args[0]));
-                    } else {
-                        throw RuntimeError("VM: unsupported model layer '" + bc_layer.name + "'");
-                    }
+                    std::vector<Value> args;
+                    args.reserve(bc_layer.int_args.size() + bc_layer.float_args.size());
+                    for (int64_t iv : bc_layer.int_args) args.emplace_back(iv);
+                    for (double fv : bc_layer.float_args) args.emplace_back(fv);
+                    layer_specs.emplace_back(bc_layer.name, std::move(args));
                 }
                 frames.back().env->define(prog.names[ins.a],
-                                          Value(ModelValue::create(bc_model.name, std::move(layers))),
+                                          Value(build_declarative_model(bc_model.name, layer_specs)),
                                           false);
                 ++ip;
                 break;
@@ -902,6 +884,25 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                 Value dv = pop();
                 Value mv = pop();
                 run_declarative_train(model_name, ds_name, mv, dv, cfg);
+                ++ip;
+                break;
+            }
+            case OpCode::BUILD_MODEL: {
+                uint32_t cnt = ins.b;
+                if (static_cast<size_t>(cnt) > stack.size() / 2) {
+                    throw RuntimeError("VM stack underflow on BUILD_MODEL");
+                }
+                std::vector<std::pair<std::string, std::vector<Value>>> layer_specs(cnt);
+                for (uint32_t i = cnt; i > 0; --i) {
+                    Value args_v = pop();
+                    Value name_v = pop();
+                    if (!args_v.is_array()) {
+                        throw RuntimeError("VM: BUILD_MODEL expects an argument array per layer");
+                    }
+                    const auto& arr = *std::get<ArrayPtr>(args_v.data);
+                    layer_specs[i - 1] = {name_v.to_string(), arr};
+                }
+                stack.emplace_back(build_declarative_model(prog.names[ins.a], layer_specs));
                 ++ip;
                 break;
             }

@@ -1,4 +1,4 @@
-# GPU Backends & Dependencies (REX v4.1.0)
+# GPU Backends & Dependencies (REX v4.1.1)
 
 ## Third-Party Dependencies
 - **OpenSSL**: Required by CMake for TLS/HTTPS and SHA-256 support.

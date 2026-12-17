@@ -8,17 +8,17 @@ A fast, complete reference for REX syntax, CLI commands, standard builtins, tens
 
 ## CLI
 
-All file-taking commands require a **regular file** (directories are rejected with a non-zero exit). `--max-depth N` accepts `1..256` (default `64`), may be written `--max-depth N` or `--max-depth=N`, and can appear before or after the file path (invalid values exit `2`).
+All file-taking commands require a **regular file** (directories are rejected with a non-zero exit). `--max-depth N` accepts `1..256` (default `64`), `--max-steps N` (`vm` and `debug` only) accepts any positive integer instruction budget (uncatchable by `try`/`catch`, exits `1` on exhaustion), and both accept `--flag N` or `--flag=N` before or after the file path (invalid values exit `2`).
 
 ### Running, checking & building
 
 | Goal | Command |
 |---|---|
 | Run on the interpreter | `rex run [--max-depth N] file.rex` |
-| Run source or `.rexc` on the bytecode VM | `rex vm [--max-depth N] file.rex\|file.rexc` |
+| Run source or `.rexc` on the bytecode VM | `rex vm [--max-depth N] [--max-steps N] file.rex\|file.rexc` |
 | Compile & validate optimized `.rexc` (v2) | `rex compile file.rex [out.rexc]` (or `-o out.rexc`) |
 | Build standalone native executable | `rex build file.rex [out]` (or `-o out`) |
-| Step-debug on the bytecode VM | `rex debug [--max-depth N] file.rex` |
+| Step-debug on the bytecode VM | `rex debug [--max-depth N] [--max-steps N] file.rex` |
 | Profile calls & tensor memory | `rex profile [--max-depth N] file.rex` |
 | Check syntax, imports & types only | `rex check file.rex` |
 | Run static lint & style checks | `rex lint file.rex` |
@@ -62,7 +62,7 @@ All file-taking commands require a **regular file** (directories are rejected wi
 
 ## Interactive Debugger
 
-Start with `rex debug file.rex` (supports `--max-depth N`). Breakpoints are validated against executable lines and fire repeatedly on every call into a function.
+Start with `rex debug file.rex` (supports `--max-depth N` and `--max-steps N`). Breakpoints are validated against executable lines and fire repeatedly on every call into a function.
 
 | Command | Alias | Action |
 |---|---|---|
@@ -501,11 +501,9 @@ Unknown keys or values are rejected with a diagnostic.
 | Tensors, autograd, tensor-scalar ops, unary `-tensor` | Yes | Yes |
 | Structural `==` / `!=` (incl. aggregates) | Yes | Yes |
 | `Option` / `Result` builtins (`ok`, `err`, `some`, `none`, ...) | Yes | Yes |
-| `model Name { layers { ... } }`, `dataset`, `train`, `infer`, `nn_sequential` | Yes | Yes* |
+| `model Name { layers { ... } }` (incl. dynamic args), `dataset`, `train`, `infer`, `nn_sequential` | Yes | Yes |
 | `import "mod.rex"` and `import "mod.rex" as alias` | Yes | Yes |
 | Cycle collection (`gc_collect()` + automatic teardown) | Yes | Yes |
-
-*\*`model` layer arguments in declarative `model { layers { ... } }` blocks must be compile-time numeric expressions when targeting the VM (dynamic sizes work via `nn_sequential` / `layer_linear`).*
 
 `rex build` embeds `.rexc` bytes directly in the executable and loads them from memory (no `TMPDIR` needed at runtime). Uncaught runtime errors print `runtime error: ...` and exit `1`.
 

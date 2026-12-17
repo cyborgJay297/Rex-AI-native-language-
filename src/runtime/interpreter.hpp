@@ -95,7 +95,11 @@ private:
 };
 
 // Shared declarative ML helpers used by both the tree-walk interpreter and the
-// bytecode VM so `dataset` and `train` behave identically across backends.
+// bytecode VM so `model`, `dataset`, and `train` behave identically across backends.
+ModelPtr build_declarative_model(const std::string& name,
+                                 const std::vector<std::pair<std::string, std::vector<Value>>>& layers,
+                                 const SourceSpan& span = {});
+
 DatasetPtr build_declarative_dataset(const std::string& name,
                                      const std::vector<std::pair<std::string, Value>>& props,
                                      const SourceSpan& span = {});

@@ -26,10 +26,11 @@ target and keep documentation aligned with actual capabilities:
 
 - [ ] **Pick the primary production target** (embedded scripting/inference DSL,
   CPU ML scripting runtime, or full GPU-backed deep-learning framework).
-- [ ] **Document a formal stability / compatibility policy** for language
-  syntax, `.rexc` bytecode versions, `.rexm` checkpoints, and CLI flags
-  (note: `.rexc` v3 currently preserves v1/v2 opcode IDs and fallback paths).
-- [ ] **Align version metadata across legacy docs** (`architecture.md`,
+- [x] **Document a formal stability / compatibility policy** for language
+  syntax, `.rexc` bytecode versions, `.rexm` checkpoints, and CLI flags —
+  added [`stability.md`](stability.md) (`.rexc` v3 preserves v1/v2 opcode IDs
+  and fallback paths).
+- [x] **Align version metadata across legacy docs** (`architecture.md`,
   `gpu_and_dependencies.md`, `testing_matrix.md`) with `src/version.hpp`
   (`4.1.1`).
 
@@ -83,14 +84,23 @@ untrusted inputs and cyclic graphs, and automated sanitizer/example coverage in 
   - Added a dedicated Linux ThreadSanitizer (`-fsanitize=thread`) CI job with a
     matching `g++` wrapper for `rex build`.
   - Expanded `tests/fuzz_v4.cpp` to 6 targets (12,000 default deterministic
-    rounds; adding ONNX Protobuf, REXD, PPM, WAV, and JSONL loaders and widening
-    bytecode opcode fuzzing to `0..63`) and added differential, cycle-collector,
-    hardening, and concurrency tests in `tests/test_v4.cpp` (235 total checks).
+    rounds; adding ONNX Protobuf, REXD, PPM, WAV, and JSONL loaders, widening
+    bytecode opcode fuzzing to `0..63`, and executing validated random bytecode
+    under the VM fuel limit) and added differential, cycle-collector, fuel-limit,
+    dynamic-`model`, hardening, and concurrency tests in `tests/test_v4.cpp`
+    (238 total checks).
+- [x] **VM instruction-count ("fuel") limit & dynamic `model` layer arguments:**
+  - Added `BytecodeVM::set_max_instructions(size_t)` (`0` = unlimited) checked
+    outside the `try`/`catch` dispatch block so loops cannot swallow fuel
+    exhaustion, exposed via `--max-steps N` / `--max-steps=N` (exit `2` on
+    invalid values, exit `1` on exhaustion) on `rex vm` and `rex debug`, and
+    wired into `tests/fuzz_v4.cpp` target 3.
+  - Added shared `build_declarative_model(...)` (with strict runtime type/range
+    validation for `dense`/`linear`, `dropout`, and `batch_norm`) and the
+    `BUILD_MODEL` opcode (appended after `TRAIN`; legacy `MODEL_DECL` kept for
+    v1/v2 compatibility) so declarative `model` layer arguments evaluate arbitrary
+    runtime expressions on the VM and `rex build`.
 - [ ] **Remaining Phase 1 follow-ups:**
-  - Add a VM instruction-count ("fuel") limit so fuzzed bytecode can be executed
-    safely as well as validated.
-  - Support dynamic (non-compile-time-constant) layer arguments in VM `model`
-    declarations.
   - Add continuous coverage-guided fuzzing (`libFuzzer` / OSS-Fuzz) and tighten
     `sema.cpp` static checks for `any`-typed builtins.
   - Add a native OS trust-store option on Windows/macOS (beyond OpenSSL default

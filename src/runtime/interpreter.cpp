@@ -344,43 +344,17 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
         // Handled by ModuleLoader and execute_graph
     } else if (auto* m = dynamic_cast<const ModelDecl*>(stmt)) {
         declared_models_.push_back(m->name);
-        std::vector<Layer> layers;
+        std::vector<std::pair<std::string, std::vector<Value>>> layer_specs;
+        layer_specs.reserve(m->layers.size());
         for (const auto& spec : m->layers) {
-            if (spec.name == "dense" || spec.name == "linear") {
-                if (spec.args.size() != 2) {
-                    throw RuntimeError("Model layer '" + spec.name + "' requires (in_features, out_features)", m->span);
-                }
-                Value in_v = eval_expr(spec.args[0].value.get(), env);
-                Value out_v = eval_expr(spec.args[1].value.get(), env);
-                layers.push_back(Layer::make_linear(in_v.as_int(), out_v.as_int()));
-            } else if (spec.name == "relu") {
-                layers.push_back(Layer::make_activation(LayerKind::ReLU));
-            } else if (spec.name == "sigmoid") {
-                layers.push_back(Layer::make_activation(LayerKind::Sigmoid));
-            } else if (spec.name == "tanh") {
-                layers.push_back(Layer::make_activation(LayerKind::Tanh));
-            } else if (spec.name == "softmax") {
-                layers.push_back(Layer::make_activation(LayerKind::Softmax));
-            } else if (spec.name == "gelu") {
-                layers.push_back(Layer::make_activation(LayerKind::GELU));
-            } else if (spec.name == "silu") {
-                layers.push_back(Layer::make_activation(LayerKind::SiLU));
-            } else if (spec.name == "dropout") {
-                double p = 0.5;
-                if (!spec.args.empty()) {
-                    Value pv = eval_expr(spec.args[0].value.get(), env);
-                    p = pv.is_float() ? std::get<double>(pv.data) : static_cast<double>(std::get<int64_t>(pv.data));
-                }
-                layers.push_back(Layer::make_dropout(p));
-            } else if (spec.name == "batch_norm") {
-                if (spec.args.empty()) throw RuntimeError("batch_norm requires num_features", m->span);
-                int64_t nf = std::get<int64_t>(eval_expr(spec.args[0].value.get(), env).data);
-                layers.push_back(Layer::make_batch_norm(nf));
-            } else {
-                throw RuntimeError("Unsupported layer '" + spec.name + "' in model '" + m->name + "'", m->span);
+            std::vector<Value> args;
+            args.reserve(spec.args.size());
+            for (const auto& arg : spec.args) {
+                args.push_back(eval_expr(arg.value.get(), env));
             }
+            layer_specs.emplace_back(spec.name, std::move(args));
         }
-        env->define(m->name, Value(ModelValue::create(m->name, std::move(layers))), false);
+        env->define(m->name, Value(build_declarative_model(m->name, layer_specs, m->span)), false);
     } else if (auto* ds = dynamic_cast<const DatasetDecl*>(stmt)) {
         declared_datasets_.push_back(ds->name);
         std::vector<std::pair<std::string, Value>> props;
@@ -747,6 +721,69 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
     }
 
     throw RuntimeError("Unsupported expression in runtime", expr->span);
+}
+
+ModelPtr build_declarative_model(const std::string& name,
+                                 const std::vector<std::pair<std::string, std::vector<Value>>>& layer_specs,
+                                 const SourceSpan& span) {
+    std::vector<Layer> layers;
+    layers.reserve(layer_specs.size());
+    try {
+        for (const auto& [lname, args] : layer_specs) {
+            if (lname == "dense" || lname == "linear") {
+                if (args.size() != 2) {
+                    throw RuntimeError("Model layer '" + lname + "' requires (in_features, out_features)", span);
+                }
+                if (!args[0].is_int() || !args[1].is_int()) {
+                    throw RuntimeError("Model layer '" + lname + "' requires integer dimensions", span);
+                }
+                layers.push_back(Layer::make_linear(std::get<int64_t>(args[0].data),
+                                                    std::get<int64_t>(args[1].data)));
+            } else if (lname == "relu") {
+                layers.push_back(Layer::make_activation(LayerKind::ReLU));
+            } else if (lname == "sigmoid") {
+                layers.push_back(Layer::make_activation(LayerKind::Sigmoid));
+            } else if (lname == "tanh") {
+                layers.push_back(Layer::make_activation(LayerKind::Tanh));
+            } else if (lname == "softmax") {
+                layers.push_back(Layer::make_activation(LayerKind::Softmax));
+            } else if (lname == "gelu") {
+                layers.push_back(Layer::make_activation(LayerKind::GELU));
+            } else if (lname == "silu") {
+                layers.push_back(Layer::make_activation(LayerKind::SiLU));
+            } else if (lname == "dropout") {
+                double p = 0.5;
+                if (args.size() > 1) {
+                    throw RuntimeError("Model layer 'dropout' accepts at most 1 probability argument", span);
+                }
+                if (args.size() == 1) {
+                    if (!args[0].is_number()) {
+                        throw RuntimeError("Model layer 'dropout' probability must be a number", span);
+                    }
+                    p = args[0].as_double();
+                }
+                if (!std::isfinite(p) || p < 0.0 || p > 1.0) {
+                    throw RuntimeError("dropout probability must be in [0, 1]", span);
+                }
+                layers.push_back(Layer::make_dropout(p));
+            } else if (lname == "batch_norm") {
+                if (args.size() != 1) {
+                    throw RuntimeError("batch_norm requires num_features", span);
+                }
+                if (!args[0].is_int()) {
+                    throw RuntimeError("batch_norm num_features must be an integer", span);
+                }
+                layers.push_back(Layer::make_batch_norm(std::get<int64_t>(args[0].data)));
+            } else {
+                throw RuntimeError("Unsupported layer '" + lname + "' in model '" + name + "'", span);
+            }
+        }
+        return ModelValue::create(name, std::move(layers));
+    } catch (const RuntimeError&) {
+        throw;
+    } catch (const std::exception& e) {
+        throw RuntimeError(e.what(), span);
+    }
 }
 
 DatasetPtr build_declarative_dataset(const std::string& name,

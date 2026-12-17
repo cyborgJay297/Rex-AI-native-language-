@@ -2168,5 +2168,110 @@ void run_v4_tests(int& passed, int& failed) {
             check(ok1 && ok2 && fv.is_array() && std::get<rex::ArrayPtr>(fv.data)->at(0).as_int() == 42,
                   "Phase 1 (15h): concurrent interpreter/VM/future_spawn/gc_collect executes cleanly");
         }
+
+        // 15i: VM instruction-count ("fuel") limit cannot be caught by try/catch; --max-steps CLI flag
+        {
+            fs::path tmp = fs::temp_directory_path() / "rex_phase1_fuel";
+            fs::remove_all(tmp);
+            fs::create_directories(tmp);
+            fs::path inf = tmp / "inf.rex";
+            {
+                std::ofstream f(inf);
+                f << "var i = 0\n"
+                     "while true {\n"
+                     "  try { i = i + 1 } catch e { i = i + 1 }\n"
+                     "}\n";
+            }
+            rex::DiagnosticEngine diags;
+            rex::ModuleLoader loader(diags);
+            auto graph = loader.load_file(inf.string());
+            rex::SemanticAnalyzer sema(diags);
+            sema.analyze_graph(graph);
+            rex::BytecodeCompiler comp;
+            auto bc = comp.compile_graph(graph);
+            std::ostringstream out;
+            rex::BytecodeVM vm(out);
+            vm.set_max_instructions(200);
+            bool hit_limit = false;
+            try {
+                (void)vm.execute(bc);
+            } catch (const rex::RuntimeError& e) {
+                hit_limit = std::string(e.what()).find("instruction limit") != std::string::npos;
+            }
+            bool cli_ok = true;
+            if (!rex_cli.empty()) {
+                rex::platform::ProcessOptions quiet{true};
+                fs::path fin = tmp / "fin.rex";
+                { std::ofstream f(fin); f << "print(1 + 2)\n"; }
+                auto r_inf = rex::platform::run_process({rex_cli.string(), "vm", "--max-steps", "100", inf.string()}, "", quiet);
+                auto r_fin = rex::platform::run_process({rex_cli.string(), "vm", fin.string(), "--max-steps=100"}, "", quiet);
+                auto r_zero = rex::platform::run_process({rex_cli.string(), "vm", "--max-steps", "0", fin.string()}, "", quiet);
+                cli_ok = r_inf.exited && r_inf.exit_code == 1 &&
+                         r_fin.exited && r_fin.exit_code == 0 &&
+                         r_zero.exited && r_zero.exit_code == 2;
+            }
+            check(hit_limit && vm.instructions_executed() == 200 && cli_ok,
+                  "Phase 1 (15i): VM instruction fuel limit aborts try/catch loops and honors --max-steps");
+            fs::remove_all(tmp);
+        }
+
+        // 15j: dynamic (non-const) model layer arguments, invalid-arg RuntimeError, and legacy MODEL_DECL compat
+        {
+            const std::string dyn_src =
+                "seed_rng(77)\n"
+                "let in_d = 3\n"
+                "let hid = 5\n"
+                "let out_d = 2\n"
+                "let p = 0\n"
+                "fn make_hidden(n: i64) -> i64 { return n + 1 }\n"
+                "model DynNet {\n"
+                "  layers {\n"
+                "    dense(in_d, make_hidden(hid)),\n"
+                "    batch_norm(make_hidden(hid)),\n"
+                "    relu(),\n"
+                "    dropout(p),\n"
+                "    dense(make_hidden(hid), out_d)\n"
+                "  }\n"
+                "}\n"
+                "let x = tensor_ones([2, 3])\n"
+                "let y = infer DynNet(x)\n"
+                "print(shape(y), y)\n";
+            auto ri = run_rex_v4(dyn_src, false);
+            auto rv = run_rex_v4(dyn_src, true);
+
+            // Legacy v2 MODEL_DECL opcode still constructs a model cleanly
+            rex::BytecodeProgram legacy;
+            legacy.version = 2;
+            rex::BcModel bm;
+            bm.name = "OldNet";
+            bm.layers.push_back({"dense", {2, 1}, {}});
+            bm.layers.push_back({"relu", {}, {}});
+            legacy.models.push_back(bm);
+            uint32_t nm = legacy.add_name("OldNet");
+            legacy.code.push_back({rex::OpCode::MODEL_DECL, nm, 0, 1});
+            legacy.code.push_back({rex::OpCode::LOAD_VAR, nm, 0, 1});
+            legacy.code.push_back({rex::OpCode::HALT, 0, 0, 1});
+            auto bytes = rex::serialize_rexc(legacy);
+            auto loaded = rex::load_rexc_from_memory(bytes.data(), bytes.size());
+            std::ostringstream lout;
+            rex::BytecodeVM lvm(lout);
+            rex::Value lval = lvm.execute(loaded);
+
+            check(ri.ok && rv.ok && ri.stdout_text == rv.stdout_text &&
+                      ri.stdout_text.rfind("[2, 2] ", 0) == 0 && lval.is_model(),
+                  "Phase 1 (15j): dynamic model layer args match across VM/interpreter and legacy MODEL_DECL works");
+
+            // Invalid dynamic dropout probability raises a catchable RuntimeError on both backends
+            check_parity(
+                "let bad_p = 1.5\n"
+                "try {\n"
+                "  model Bad { layers { dropout(bad_p) } }\n"
+                "  print(\"no\")\n"
+                "} catch e {\n"
+                "  print(\"caught\")\n"
+                "}\n",
+                "caught\n",
+                "Phase 1 (15j): invalid dynamic model layer arguments raise catchable RuntimeError");
+        }
     }
 }
