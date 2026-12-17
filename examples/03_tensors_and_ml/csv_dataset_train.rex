@@ -2,7 +2,7 @@
 
 seed_rng(42)
 
-let raw = dataset_load_csv("examples/iris_mini.csv")
+let raw = dataset_load_csv("examples/data/iris_mini.csv")
 print("Loaded rows:", len(raw), "columns:", dataset_columns(raw))
 
 let norm = dataset_normalize(raw)

@@ -55,8 +55,8 @@ All file-taking commands require a **regular file** (directories are rejected wi
 
 ### Windows paths
 
-- **PowerShell:** `.\build-cmake\rex.exe run examples\hello.rex`
-- **MSYS2 UCRT64:** `./build-cmake/rex.exe run examples/hello.rex`
+- **PowerShell:** `.\build-cmake\rex.exe run examples\01_basics\hello.rex`
+- **MSYS2 UCRT64:** `./build-cmake/rex.exe run examples/01_basics/hello.rex`
 
 ---
 
