@@ -52,7 +52,18 @@ enum class OpCode : uint8_t {
     MAKE_CLOSURE,   // u32 fn_idx (captures current lexical Environment)
     PUSH_SCOPE,     // push child lexical Environment
     POP_SCOPE,      // pop child lexical Environment
-    HALT
+    HALT,
+    // REX-v4.1.2 (bytecode v3): appended after HALT so existing v1/v2 opcode IDs stay unchanged.
+    MEMBER_SET,     // u32 name_idx (pops val, target -> pushes val)
+    MAKE_STRUCT,    // u32 type_name_idx, u32 field_count (pops key/val pairs)
+    MAKE_ENUM,      // u32 enum_name_idx, u32 variant_count (pops variant names)
+    MAKE_MODULE,    // u32 mod_name_idx, u32 export_count (pops name/val pairs)
+    INFER,          // pops input tensor, model -> pushes output tensor
+    TRY_BEGIN,      // u32 catch_ip
+    TRY_END,        // pop top exception handler
+    THROW,          // pops value, throws value.to_string()
+    DATASET_DECL,   // u32 dataset_name_idx, u32 prop_count (pops key/val pairs)
+    TRAIN           // u32 config_count (pops cfg pairs, ds_name, model_name, ds, model)
 };
 
 const char* opcode_name(OpCode op);

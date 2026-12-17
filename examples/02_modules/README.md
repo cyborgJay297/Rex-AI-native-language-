@@ -10,7 +10,7 @@ This folder shows how to split REX code into small, reusable modules and import 
 | `stats.rex` | Library | `arr_sum`, `arr_mean`, `arr_var`, `arr_std`, `arr_min`, `arr_max`, `arr_argmax`, `arr_scale` |
 | `assert_utils.rex` | Library | `new_suite`, `assert_true`, `assert_eq`, `assert_ne`, `assert_near`, `suite_summary` |
 | `main.rex` | Entrypoint | Direct `import "..."` across all three modules + self-check (**`rex run` + `rex vm` + `rex build`**) |
-| `aliased_main.rex` | Entrypoint | Namespaced `import "..." as alias` (**`rex run`** only) |
+| `aliased_main.rex` | Entrypoint | Namespaced `import "..." as alias` (**`rex run` + `rex vm` + `rex build`**) |
 
 ## Run
 
@@ -22,8 +22,10 @@ rex run examples/02_modules/main.rex
 rex vm examples/02_modules/main.rex
 rex build examples/02_modules/main.rex main_mod && ./main_mod
 
-# Namespaced imports (interpreter)
+# Namespaced imports (interpreter, VM, or native build)
 rex run examples/02_modules/aliased_main.rex
+rex vm examples/02_modules/aliased_main.rex
+rex build examples/02_modules/aliased_main.rex aliased_mod && ./aliased_mod
 ```
 
 ## Reusing in your own experiments

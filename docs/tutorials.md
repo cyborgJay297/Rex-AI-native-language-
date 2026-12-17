@@ -232,7 +232,7 @@ let hit: Option<i64> = find_first_even([1, 3, 8, 9])
 let miss: Option<i64> = find_first_even([1, 3, 5])
 print("hit:", unwrap_or(hit, -1), "miss:", unwrap_or(miss, -1))
 
--- Exceptions via try / catch / throw (interpreter)
+-- Exceptions via try / catch / throw (interpreter + VM)
 try {
   throw "unexpected state"
 } catch err_msg {
@@ -480,7 +480,7 @@ Inspect [`examples/02_modules/math_ops.rex`](../examples/02_modules/math_ops.rex
 rex run examples/02_modules/main.rex
 ```
 
-Use `import "math_ops.rex"` to import declarations into the current scope (works in both interpreter and VM), or `import "math_ops.rex" as math` to namespace them under `math` (interpreter only).
+Use `import "math_ops.rex"` to import declarations into the current scope, or `import "math_ops.rex" as math` to namespace them under `math` (both work in the interpreter and bytecode VM).
 
 ### Creating a project and managing packages
 
@@ -562,7 +562,7 @@ Expected output:
 true false true
 ```
 
-The generated binary embeds the `.rexc` bytes and loads them directly from memory — no writable temp directory is needed at runtime — and wraps execution in `try`/`catch` so runtime errors print `runtime error: ...` and exit `1`. Set `REX_CXX` if you want `rex build` to use a compiler other than `g++`. If a program uses an interpreter-only construct (such as `match` or aliased imports), `rex build` reports a `bytecode error` and exits non-zero instead of producing a broken binary.
+The generated binary embeds the `.rexc` bytes and loads them directly from memory — no writable temp directory is needed at runtime — and wraps execution in `try`/`catch` so runtime errors print `runtime error: ...` and exit `1`. Set `REX_CXX` if you want `rex build` to use a compiler other than `g++`. If a program uses a construct unsupported by the bytecode compiler (such as non-constant arguments inside a declarative `model` layer), `rex build` reports a `bytecode error` and exits non-zero instead of producing a broken binary.
 
 ### 4. Profile execution
 

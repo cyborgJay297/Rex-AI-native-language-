@@ -87,7 +87,7 @@ ctest --test-dir build-cmake --output-on-failure
   cmake --build build-san && ctest --test-dir build-san --output-on-failure
   ```
 - Benchmarks are built by default as `build-cmake/rex_bench`.
-- CTest runs the unit/integration suite (`rex_tests`, 225 checks) and 10,000 deterministic fuzz rounds (`rex_fuzz`) across lexer/parser, JSON, bytecode, binary loaders, and manifests.
+- CTest runs the unit/integration suite (`rex_tests`, 235 checks) and 12,000 deterministic fuzz rounds (`rex_fuzz`) across lexer/parser, JSON, bytecode, binary loaders, manifests, and ONNX/REXD/PPM/WAV/JSONL loaders.
 
 GitHub Actions runs `-DREX_WERROR=ON` builds on Ubuntu, macOS, and Windows on every push and pull request to `main`, plus Linux ASan/UBSan and a 60-second timed fuzz job.
 
@@ -147,7 +147,7 @@ src/
 ├── pkg/         # Local package manager (rex.toml, rex.lock, atomic staged SHA-256 installs)
 ├── platform/    # Cross-platform POSIX/Windows layer (sockets, processes, atomic writes, dlopen)
 └── cli/         # `rex` command-line interface & standalone native-build driver
-tests/           # rex_tests (unit/integration) & rex_fuzz (5-target deterministic fuzzer)
+tests/           # rex_tests (unit/integration) & rex_fuzz (6-target deterministic fuzzer)
 benchmarks/      # rex_bench (SIMD & runtime microbenchmarks)
 examples/        # Organized runnable examples, reusable modules & playground
 docs/            # Guides, tutorials, cheat sheet, spec, and compatibility matrices
@@ -174,6 +174,7 @@ This demonstrates that REX's data, training, evaluation, and model-persistence p
 | [`docs/language_spec.md`](docs/language_spec.md) | Concise language, type system, equality, and execution-mode spec |
 | [`docs/onnx_compatibility.md`](docs/onnx_compatibility.md) | Export/import operator table and ONNX limitations |
 | [`docs/status.md`](docs/status.md) | Implemented, partial, and planned capabilities |
+| [`docs/roadmap.md`](docs/roadmap.md) | Phased production-readiness roadmap and milestones |
 | [`docs/gpu_and_dependencies.md`](docs/gpu_and_dependencies.md) | Optional CUDA/Vulkan builds and backend probing |
 | [`docs/architecture.md`](docs/architecture.md) | High-level compiler and runtime architecture |
 | [`docs/testing_matrix.md`](docs/testing_matrix.md) | Historical testing matrix snapshot |

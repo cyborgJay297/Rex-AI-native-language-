@@ -141,6 +141,7 @@ void SemanticAnalyzer::init_builtins(std::shared_ptr<SemaScope> scope) {
     def_builtin("is_none", Type::make_function({any}, Type::make(TypeKind::Bool)));
     def_builtin("unwrap", Type::make_function({any}, any));
     def_builtin("unwrap_or", Type::make_function({any, any}, any));
+    def_builtin("gc_collect", Type::make_function({}, Type::make(TypeKind::I64)));
 }
 
 void SemanticAnalyzer::analyze(const Program& program) {

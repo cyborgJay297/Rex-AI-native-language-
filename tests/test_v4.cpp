@@ -6,6 +6,7 @@
 #include "runtime/data_net_v4.hpp"
 #include "runtime/dataset.hpp"
 #include "runtime/ffi_onnx.hpp"
+#include "runtime/gc.hpp"
 #include "runtime/gpu.hpp"
 #include "runtime/interpreter.hpp"
 #include "runtime/json.hpp"
@@ -17,6 +18,7 @@
 #include "vm/compiler.hpp"
 #include "vm/vm.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -84,7 +86,8 @@ fs::path cli_path() {
 
 RunResult run_rex_v4(const std::string& src, bool use_vm = false) {
     RunResult r;
-    fs::path tmp = fs::temp_directory_path() / "rex_v4_src_test.rex";
+    static std::atomic<uint64_t> seq{0};
+    fs::path tmp = fs::temp_directory_path() / ("rex_v4_src_test_" + std::to_string(seq.fetch_add(1)) + ".rex");
     {
         std::ofstream f(tmp);
         f << src;
@@ -1487,11 +1490,17 @@ void run_v4_tests(int& passed, int& failed) {
 
             fs::path mod_a = tmp / "mod_a.rex";
             fs::path imp_src = tmp / "imp.rex";
-            { std::ofstream f(mod_a); f << "pub fn hi() -> i64 { return 1 }\n"; }
-            { std::ofstream f(imp_src); f << "import \"mod_a.rex\" as m\nprint(m.hi())\n"; }
-            auto b_imp = rex::platform::run_process({rex_cli.string(), "build", imp_src.string(), (tmp / ("imp_bin" + ext)).string()}, "", quiet);
-            check(b_imp.exited && b_imp.exit_code != 0,
-                  "v4.1.1 #8b: rex build rejects unsupported aliased import at build time");
+            fs::path imp_bin = tmp / ("imp_bin" + ext);
+            { std::ofstream f(mod_a); f << "fn hi() -> i64 { return 1 }\n"; }
+            { std::ofstream f(imp_src); f << "import \"mod_a.rex\" as m\nif m.hi() != 1 { throw \"bad\" }\n"; }
+            auto b_imp = rex::platform::run_process({rex_cli.string(), "build", imp_src.string(), imp_bin.string()}, "", quiet);
+            bool imp_ran_ok = false;
+            if (b_imp.exited && b_imp.exit_code == 0) {
+                auto rr = rex::platform::run_process({imp_bin.string()}, "", quiet);
+                imp_ran_ok = rr.exited && !rr.signalled && rr.exit_code == 0;
+            }
+            check(imp_ran_ok,
+                  "v4.1.2: rex build compiles and runs aliased module imports natively");
 
             // #16: --max-depth honored by rex vm before and after path
             fs::path rec_src = tmp / "rec100.rex";
@@ -1844,5 +1853,320 @@ void run_v4_tests(int& passed, int& failed) {
         }
 
         fs::remove_all(tmp);
+    }
+
+    // 15. Phase 1 production-readiness: full VM parity, cycle collector, media/WS hardening, concurrency
+    {
+        auto check_parity = [&](const std::string& src, const std::string& expected, const std::string& label) {
+            auto ri = run_rex_v4(src, false);
+            auto rv = run_rex_v4(src, true);
+            check(ri.ok && rv.ok && ri.stdout_text == expected && rv.stdout_text == expected, label);
+        };
+
+        // 15a: struct, enum, member assign, match (primitives, enum, aggregate, wildcard, loop break/continue)
+        check_parity(
+            "struct Point { x: i64, y: i64 }\n"
+            "enum Color { Red, Green, Blue }\n"
+            "var p = Point { x: 2, y: 5 }\n"
+            "p.x = 9\n"
+            "print(p.x, p.y, Color.Red == Color.Red, Color.Red == Color.Blue)\n"
+            "let c = Color.Green\n"
+            "match c {\n"
+            "  case Color.Red => { print(\"R\") }\n"
+            "  case Color.Green => { print(\"G\") }\n"
+            "  case _ => { print(\"O\") }\n"
+            "}\n"
+            "match [1, 2] {\n"
+            "  case [1, 3] => { print(\"no\") }\n"
+            "  case [1, 2] => { print(\"yes\") }\n"
+            "}\n"
+            "var sum_m = 0\n"
+            "for i in range(0, 6) {\n"
+            "  match i {\n"
+            "    case 2 => { continue }\n"
+            "    case 4 => { break }\n"
+            "    case _ => { sum_m = sum_m + i }\n"
+            "  }\n"
+            "}\n"
+            "print(sum_m)\n",
+            "9 5 true false\nG\nyes\n4\n",
+            "Phase 1 (15a): VM/interpreter parity for struct, enum, member assign, and match");
+
+        // 15b: try/catch/throw across calls, nested rethrow, runtime errors, and break/continue/return unwind
+        check_parity(
+            "fn boom(x: i64) -> i64 {\n"
+            "  if x == 1 { throw \"bad_one\" }\n"
+            "  if x == 2 { return 10 / 0 }\n"
+            "  try {\n"
+            "    if x == 3 { return 77 }\n"
+            "  } catch e {\n"
+            "    return -1\n"
+            "  }\n"
+            "  return x\n"
+            "}\n"
+            "try { boom(1) } catch e { print(\"c1:\" + e) }\n"
+            "try { boom(2) } catch e { print(\"c2:\" + e) }\n"
+            "print(boom(3), boom(4))\n"
+            "try {\n"
+            "  try { throw 42 } catch inner { throw \"wrap:\" + inner }\n"
+            "} catch outer {\n"
+            "  print(outer)\n"
+            "}\n"
+            "var acc = 0\n"
+            "for i in range(0, 5) {\n"
+            "  try {\n"
+            "    if i == 1 { continue }\n"
+            "    if i == 3 { break }\n"
+            "    acc = acc + i\n"
+            "  } catch e {\n"
+            "    acc = -999\n"
+            "  }\n"
+            "}\n"
+            "print(acc)\n",
+            "c1:bad_one\nc2:Division by zero\n77 4\nwrap:42\n2\n",
+            "Phase 1 (15b): VM/interpreter parity for try/catch/throw and handler unwinding");
+
+        // 15c: for-loop iterates past null elements without terminating early
+        check_parity(
+            "var cnt = 0\n"
+            "var out = []\n"
+            "for item in [1, null, 2, null, 3] {\n"
+            "  cnt = cnt + 1\n"
+            "  push(out, item)\n"
+            "}\n"
+            "print(cnt, out)\n",
+            "5 [1, null, 2, null, 3]\n",
+            "Phase 1 (15c): VM/interpreter parity for iterating arrays containing null");
+
+        // 15d: declarative dataset, train, and infer parity
+        {
+            const std::string ml_src =
+                "seed_rng(1234)\n"
+                "let x = tensor_from([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]])\n"
+                "let y = tensor_from([[1.0], [0.0], [1.0], [0.0]])\n"
+                "dataset D { features: x, labels: y }\n"
+                "model M { layers { dense(2, 4), relu(), dense(4, 1) } }\n"
+                "let before = infer M(x)\n"
+                "train M using D { optimizer: \"sgd\", loss: \"mse\", epochs: 3, lr: 0.05, batch: 2 }\n"
+                "let after = infer M(x)\n"
+                "print(before, after)\n";
+            auto ri = run_rex_v4(ml_src, false);
+            auto rv = run_rex_v4(ml_src, true);
+            check(ri.ok && rv.ok && !ri.stdout_text.empty() && ri.stdout_text == rv.stdout_text,
+                  "Phase 1 (15d): VM/interpreter parity for dataset, train, and infer");
+        }
+
+        // 15e: isolated multi-module compile_graph (aliased + direct imports, private helper separation)
+        {
+            fs::path tmp = fs::temp_directory_path() / "rex_phase1_mods";
+            fs::remove_all(tmp);
+            fs::create_directories(tmp);
+            {
+                std::ofstream f(tmp / "a.rex");
+                f << "fn secret() -> i64 { return 10 }\n"
+                     "enum Tag { First, Second }\n"
+                     "fn calc(x: i64) -> i64 { return x + secret() }\n";
+            }
+            {
+                std::ofstream f(tmp / "b.rex");
+                f << "fn secret() -> i64 { return 200 }\n"
+                     "fn calc(x: i64) -> i64 { return x + secret() }\n";
+            }
+            {
+                std::ofstream f(tmp / "c.rex");
+                f << "fn direct_val() -> i64 { return 40000 }\n";
+            }
+            {
+                std::ofstream f(tmp / "main.rex");
+                f << "import \"a.rex\" as mod_a\n"
+                     "import \"b.rex\" as mod_b\n"
+                     "import \"c.rex\"\n"
+                     "fn secret() -> i64 { return 3000 }\n"
+                     "print(mod_a.calc(1), mod_b.calc(2), secret(), direct_val(), mod_a.Tag.Second == mod_a.Tag.Second)\n";
+            }
+            rex::DiagnosticEngine diags;
+            rex::ModuleLoader loader(diags);
+            auto graph = loader.load_file((tmp / "main.rex").string());
+            if (!diags.has_errors()) {
+                rex::SemanticAnalyzer sema(diags);
+                sema.analyze_graph(graph);
+            }
+            std::ostringstream out_i, out_v;
+            if (!diags.has_errors()) {
+                rex::Interpreter interp(out_i);
+                interp.execute_graph(graph);
+                rex::BytecodeCompiler comp;
+                auto bc = comp.compile_graph(graph);
+                rex::BytecodeVM vm(out_v);
+                vm.execute(bc);
+            }
+            check(!diags.has_errors() &&
+                      out_i.str() == "11 202 3000 40000 true\n" &&
+                      out_v.str() == "11 202 3000 40000 true\n",
+                  "Phase 1 (15e): VM/interpreter multi-module isolation, aliased imports, and exported enums");
+            fs::remove_all(tmp);
+        }
+
+        // 15f: cycle collector reclaims unbroken array/map/struct/closure cycles on both backends
+        //      and keeps live cycles intact (LSan enforces zero leaks on process exit).
+        {
+            const std::string cyc_src =
+                "struct Node { label: str, next: any }\n"
+                "fn spawn_cycles() {\n"
+                "  var a: array<any> = [null]\n"
+                "  a[0] = a\n"
+                "  var b: array<any> = [null]\n"
+                "  var c: array<any> = [b]\n"
+                "  b[0] = c\n"
+                "  var m: map<str, any> = {\"self\": null}\n"
+                "  m[\"self\"] = m\n"
+                "  var n = Node { label: \"dead\", next: null }\n"
+                "  n.next = n\n"
+                "  var box: array<any> = [null]\n"
+                "  fn inner() { return box }\n"
+                "  box[0] = inner\n"
+                "}\n"
+                "var live: array<any> = [\"alive\", null]\n"
+                "live[1] = live\n"
+                "spawn_cycles()\n"
+                "let collected = gc_collect()\n"
+                "print(collected >= 5, live[0], live[1][0])\n";
+            check_parity(cyc_src, "true alive alive\n",
+                         "Phase 1 (15f): cycle collector reclaims unbroken cycles and preserves live ones");
+
+            // Automatic threshold sweep over 5000 temporary cycles
+            const std::string stress_src =
+                "for i in range(0, 5000) {\n"
+                "  var t: array<any> = [null]\n"
+                "  t[0] = t\n"
+                "}\n"
+                "print(\"ok\")\n";
+            auto rs = run_rex_v4(stress_src, true);
+            check(rs.ok && rs.stdout_text == "ok\n" && rex::gc_tracked_count() < 2000,
+                  "Phase 1 (15f): automatic cycle collection bounds tracked set across 5000 dead cycles");
+        }
+
+        // 15g: WebSocket status-line / Sec-WebSocket-Accept / frame-size caps & PPM/REXC bounds
+        {
+            auto run_ws_mock = [&](const std::string& raw_reply, bool do_recv, bool valid_handshake_then_raw) -> bool {
+                int port = 0;
+                int srv = rex::platform::tcp_listen_loopback(&port, 1);
+                if (srv < 0) return false;
+                std::thread t([srv, raw_reply, valid_handshake_then_raw]() {
+                    int cli = rex::platform::tcp_accept(srv, 3000);
+                    if (cli >= 0) {
+                        rex::platform::set_socket_timeouts(cli, 3000);
+                        char buf[2048];
+                        int64_t n = rex::platform::socket_recv(cli, buf, sizeof(buf) - 1);
+                        if (n > 0) {
+                            if (valid_handshake_then_raw) {
+                                buf[n] = '\0';
+                                std::string req(buf);
+                                auto pos = req.find("Sec-WebSocket-Key: ");
+                                if (pos != std::string::npos) {
+                                    pos += 19;
+                                    auto end = req.find("\r\n", pos);
+                                    std::string key = req.substr(pos, end - pos);
+                                    std::string concat = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+                                    uint8_t digest[SHA_DIGEST_LENGTH];
+                                    SHA1(reinterpret_cast<const uint8_t*>(concat.data()), concat.size(), digest);
+                                    std::string acc = base64_encode_bytes(digest, SHA_DIGEST_LENGTH);
+                                    std::string resp = "HTTP/1.1 101 Switching Protocols\r\n"
+                                                       "Upgrade: websocket\r\n"
+                                                       "Connection: Upgrade\r\n"
+                                                       "Sec-WebSocket-Accept: " + acc + "\r\n\r\n";
+                                    rex::platform::socket_send(cli, resp.data(), resp.size());
+                                }
+                            }
+                            rex::platform::socket_send(cli, raw_reply.data(), raw_reply.size());
+                        }
+                        rex::platform::close_socket(cli);
+                    }
+                    rex::platform::close_socket(srv);
+                });
+                bool threw = false;
+                int64_t handle = -1;
+                try {
+                    handle = rex::ws_connect("ws://127.0.0.1:" + std::to_string(port) + "/", 3000);
+                    if (do_recv) (void)rex::ws_recv_text(handle);
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+                if (handle >= 0) rex::ws_close(handle);
+                t.join();
+                return threw;
+            };
+
+            const bool bad_status = run_ws_mock("HTTP/1.1 200 OK\r\nX-Note: 101\r\n\r\n", false, false);
+            const bool bad_accept = run_ws_mock(
+                "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: invalid==\r\n\r\n", false, false);
+            // FIN+text, len=127, 64-bit length = 0x7FFFFFFFFFFFFFFF (no payload sent)
+            const std::string huge_frame("\x81\x7F\x7F\xFF\xFF\xFF\xFF\xFF\xFF\xFF", 10);
+            const std::string msb_frame("\x81\x7F\x80\x00\x00\x00\x00\x00\x00\x01", 10);
+            const bool huge_rejected = run_ws_mock(huge_frame, true, true);
+            const bool msb_rejected = run_ws_mock(msb_frame, true, true);
+            check(bad_status && bad_accept && huge_rejected && msb_rejected,
+                  "Phase 1 (15g): WebSocket rejects spoofed status, bad Sec-WebSocket-Accept, huge & MSB frames");
+
+            fs::path tmp = fs::temp_directory_path() / "rex_phase1_ppm";
+            fs::remove_all(tmp);
+            fs::create_directories(tmp);
+            auto ppm_throws = [&](const std::string& name, const std::string& bytes) {
+                fs::path p = tmp / name;
+                std::ofstream f(p, std::ios::binary);
+                f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                f.close();
+                try { (void)rex::load_ppm_image(p.string()); return false; }
+                catch (const std::exception&) { return true; }
+            };
+            // Unsupported .rexc version 99 with valid FNV-1a checksum
+            std::vector<uint8_t> bad_ver = {'R', 'E', 'X', 'C', 99, 0, 0, 0, 0, 0, 0, 0};
+            uint64_t h = 14695981039346656037ULL;
+            for (uint8_t b : bad_ver) { h ^= b; h *= 1099511628211ULL; }
+            for (int i = 0; i < 8; ++i) bad_ver.push_back(static_cast<uint8_t>((h >> (i * 8)) & 0xFF));
+            bool ver_rejected = false;
+            try { (void)rex::load_rexc_from_memory(bad_ver.data(), bad_ver.size()); }
+            catch (const std::exception&) { ver_rejected = true; }
+            check(ppm_throws("big6.ppm", "P6 1000000 1000000 255\n") &&
+                      ppm_throws("big3.ppm", "P3 100000 100000 255\n") &&
+                      ppm_throws("maxv.ppm", "P6 1 1 65535\n\x00\x00\x00") &&
+                      ppm_throws("neg.ppm", "P6 -1 2 255\n") &&
+                      ver_rejected &&
+                      static_cast<uint8_t>(rex::OpCode::HALT) == 38,
+                  "Phase 1 (15g): PPM dimension/size guards, .rexc version rejection, and HALT=38 compat");
+            fs::remove_all(tmp);
+        }
+
+        // 15h: concurrent Interpreter + VM + gc_collect + future_spawn (TSan race check)
+        {
+            auto worker = [](bool use_vm, bool& ok_out) {
+                for (int r = 0; r < 10; ++r) {
+                    auto res = run_rex_v4(
+                        "var a: array<any> = [null]\n"
+                        "a[0] = a\n"
+                        "let n = gc_collect()\n"
+                        "print(1 + 2)\n", use_vm);
+                    if (!res.ok || res.stdout_text != "3\n") {
+                        ok_out = false;
+                        return;
+                    }
+                }
+                ok_out = true;
+            };
+            bool ok1 = false, ok2 = false;
+            std::thread t1(worker, false, std::ref(ok1));
+            std::thread t2(worker, true, std::ref(ok2));
+            int64_t fut = rex::future_spawn([]() {
+                auto arr = std::make_shared<std::vector<rex::Value>>();
+                arr->emplace_back(int64_t(42));
+                return rex::Value(arr);
+            });
+            rex::Value fv = rex::future_await(fut);
+            t1.join();
+            t2.join();
+            (void)rex::gc_collect();
+            check(ok1 && ok2 && fv.is_array() && std::get<rex::ArrayPtr>(fv.data)->at(0).as_int() == 42,
+                  "Phase 1 (15h): concurrent interpreter/VM/future_spawn/gc_collect executes cleanly");
+        }
     }
 }

@@ -2,6 +2,7 @@
 #include "runtime/cpu_backend.hpp"
 #include "runtime/data_net_v4.hpp"
 #include "runtime/ffi_onnx.hpp"
+#include "runtime/gc.hpp"
 #include "runtime/gpu.hpp"
 #include "runtime/nn_v4.hpp"
 #include "runtime/tensor.hpp"
@@ -333,6 +334,11 @@ void register_v4_builtins(std::shared_ptr<Environment> globals) {
             throw RuntimeError("atomic_cas(a, expected, desired)");
         }
         return Value(atomic_cas(std::get<int64_t>(args[0].data), std::get<int64_t>(args[1].data), std::get<int64_t>(args[2].data)));
+    });
+
+    def("gc_collect", [](const std::vector<Value>& args) -> Value {
+        if (!args.empty()) throw RuntimeError("gc_collect() takes no arguments");
+        return Value(static_cast<int64_t>(gc_collect()));
     });
 
     // --- Phase A: Result & Option constructors/helpers ---

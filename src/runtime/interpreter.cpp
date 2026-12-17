@@ -1,5 +1,6 @@
 #include <chrono>
 #include "runtime/interpreter.hpp"
+#include "runtime/gc.hpp"
 #include "runtime/int_math.hpp"
 
 #include "runtime/builtins.hpp"
@@ -45,7 +46,11 @@ void materialize_function_closure(Value& value) {
 
 void Environment::define(const std::string& name, Value val, bool is_mutable, bool is_const) {
     normalize_function_binding(val, this);
+    const bool may_cycle = value_may_cycle(val);
     bindings_[name] = Binding{std::move(val), is_mutable, is_const};
+    if (may_cycle) {
+        if (auto self = weak_from_this().lock()) gc_track(self);
+    }
 }
 
 Value Environment::get(const std::string& name, const SourceSpan& span) const {
@@ -67,7 +72,14 @@ void Environment::assign(const std::string& name, Value val, const SourceSpan& s
             throw RuntimeError(std::string("Cannot reassign immutable binding '") + name + "' (declared with '" + kw + "'; use 'var' for mutable bindings)", span);
         }
         normalize_function_binding(val, this);
+        const bool may_cycle = value_may_cycle(val);
         it->second.value = std::move(val);
+        if (may_cycle) {
+            if (auto self = weak_from_this().lock()) {
+                gc_track(self);
+                gc_maybe_collect();
+            }
+        }
         return;
     }
     if (parent_) {
@@ -83,7 +95,11 @@ Interpreter::Interpreter(std::ostream& out)
 }
 
 Interpreter::~Interpreter() {
-    if (globals_) globals_->clear();
+    if (globals_) {
+        globals_->clear_all();
+        globals_.reset();
+    }
+    gc_collect();
 }
 
 void Interpreter::register_builtins() {
@@ -91,19 +107,21 @@ void Interpreter::register_builtins() {
 }
 
 void Interpreter::execute(const Program& program) {
+    GcExecGuard gc_guard;
     for (const auto& stmt : program.statements) {
         exec_stmt(stmt.get(), globals_);
     }
 }
 
 void Interpreter::execute_graph(const ModuleGraph& graph) {
+    GcExecGuard gc_guard;
     std::unordered_map<const ModuleUnit*, std::shared_ptr<Environment>> module_envs;
     std::unordered_map<const ModuleUnit*, std::vector<std::string>> module_own_names;
     struct ModuleEnvCleanup {
         std::unordered_map<const ModuleUnit*, std::shared_ptr<Environment>>& envs;
         ~ModuleEnvCleanup() {
             for (auto& [_, env] : envs) {
-                if (env) env->clear();
+                if (env) env->clear_all();
             }
         }
     } cleanup{module_envs};
@@ -127,7 +145,9 @@ void Interpreter::execute_graph(const ModuleGraph& graph) {
                             for (const auto& exp_name : module_own_names[dep]) {
                                 auto b_it = dep_bindings.find(exp_name);
                                 if (b_it != dep_bindings.end()) {
-                                    ns->exports[exp_name] = b_it->second.value;
+                                    Value exp_val = b_it->second.value;
+                                    materialize_function_closure(exp_val);
+                                    ns->exports[exp_name] = std::move(exp_val);
                                 }
                             }
                             mod_env->define(*imp->alias, Value(ns), false);
@@ -181,15 +201,25 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
         Value idx = eval_expr(s->index.get(), env);
         Value val = eval_expr(s->value.get(), env);
         if (target.is_map() && idx.is_string()) {
-            auto& map = *std::get<MapPtr>(target.data);
-            map[std::get<std::string>(idx.data)] = std::move(val);
+            auto map_ptr = std::get<MapPtr>(target.data);
+            const bool may_cycle = value_may_cycle(val);
+            (*map_ptr)[std::get<std::string>(idx.data)] = std::move(val);
+            if (may_cycle) {
+                gc_track(map_ptr);
+                gc_maybe_collect();
+            }
         } else if (target.is_array() && idx.is_int()) {
-            auto& vec = *std::get<ArrayPtr>(target.data);
+            auto arr_ptr = std::get<ArrayPtr>(target.data);
             int64_t i = idx.as_int();
-            if (i < 0 || static_cast<size_t>(i) >= vec.size()) {
+            if (i < 0 || static_cast<size_t>(i) >= arr_ptr->size()) {
                 throw RuntimeError("Array index out of bounds", s->span);
             }
-            vec[static_cast<size_t>(i)] = std::move(val);
+            const bool may_cycle = value_may_cycle(val);
+            (*arr_ptr)[static_cast<size_t>(i)] = std::move(val);
+            if (may_cycle) {
+                gc_track(arr_ptr);
+                gc_maybe_collect();
+            }
         } else {
             throw RuntimeError("Index assignment requires an array with integer index or a map with string key", s->span);
         }
@@ -204,7 +234,12 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
         if (it == st->fields.end()) {
             throw RuntimeError("Struct '" + st->type_name + "' has no field '" + s->member + "'", s->span);
         }
+        const bool may_cycle = value_may_cycle(val);
         it->second = std::move(val);
+        if (may_cycle) {
+            gc_track(st);
+            gc_maybe_collect();
+        }
     } else if (auto* s = dynamic_cast<const BlockStmt*>(stmt)) {
         exec_block(s, env);
     } else if (auto* s = dynamic_cast<const IfStmt*>(stmt)) {
@@ -348,102 +383,21 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
         env->define(m->name, Value(ModelValue::create(m->name, std::move(layers))), false);
     } else if (auto* ds = dynamic_cast<const DatasetDecl*>(stmt)) {
         declared_datasets_.push_back(ds->name);
-        std::string source_path;
-        bool has_header = true;
-        int64_t label_col = -1;
-        bool do_norm = false;
-        TensorPtr feats, labels;
+        std::vector<std::pair<std::string, Value>> props;
+        props.reserve(ds->properties.size());
         for (const auto& prop : ds->properties) {
-            Value v = eval_expr(prop.value.get(), env);
-            if (prop.key == "source" && v.is_string()) source_path = std::get<std::string>(v.data);
-            else if (prop.key == "header" && v.is_bool()) has_header = std::get<bool>(v.data);
-            else if (prop.key == "label_col" && v.is_int()) label_col = v.as_int();
-            else if (prop.key == "normalize" && v.is_bool()) do_norm = std::get<bool>(v.data);
-            else if (prop.key == "features" && v.is_tensor()) feats = std::get<TensorPtr>(v.data);
-            else if (prop.key == "labels" && v.is_tensor()) labels = std::get<TensorPtr>(v.data);
+            props.emplace_back(prop.key, eval_expr(prop.value.get(), env));
         }
-        try {
-            DatasetPtr d_ptr;
-            if (!source_path.empty()) {
-                d_ptr = DatasetValue::load_csv(source_path, has_header, label_col);
-            } else if (feats && labels) {
-                d_ptr = DatasetValue::from_tensors(feats, labels);
-            } else {
-                throw RuntimeError("dataset '" + ds->name + "' requires 'source' CSV path or 'features'+'labels' tensors", ds->span);
-            }
-            if (do_norm) d_ptr = d_ptr->normalize();
-            env->define(ds->name, Value(d_ptr), false);
-        } catch (const RuntimeError&) {
-            throw;
-        } catch (const std::exception& e) {
-            throw RuntimeError(e.what(), ds->span);
-        }
+        env->define(ds->name, Value(build_declarative_dataset(ds->name, props, ds->span)), false);
     } else if (auto* tr = dynamic_cast<const TrainStmt*>(stmt)) {
         Value mv = env->get(tr->model_name, tr->span);
         Value dv = env->get(tr->dataset_name, tr->span);
-        if (!mv.is_model()) throw RuntimeError("'" + tr->model_name + "' is not a model", tr->span);
-        if (!dv.is_dataset()) throw RuntimeError("'" + tr->dataset_name + "' is not a dataset", tr->span);
-
-        ModelPtr model = std::get<ModelPtr>(mv.data);
-        DatasetPtr dataset = std::get<DatasetPtr>(dv.data);
-
-        std::string opt_name = "adam";
-        std::string loss_name = "mse";
-        int64_t epochs = 10;
-        double lr = 0.01;
-        int64_t batch_size = dataset->size();
-
+        std::vector<std::pair<std::string, Value>> config;
+        config.reserve(tr->config.size());
         for (const auto& cfg : tr->config) {
-            Value v = eval_expr(cfg.value.get(), env);
-            if (cfg.key == "optimizer") {
-                if (!v.is_string()) throw RuntimeError("'train' config 'optimizer' must be a string", tr->span);
-                opt_name = std::get<std::string>(v.data);
-            } else if (cfg.key == "loss") {
-                if (!v.is_string()) throw RuntimeError("'train' config 'loss' must be a string", tr->span);
-                loss_name = std::get<std::string>(v.data);
-            } else if (cfg.key == "epochs") {
-                if (!v.is_int()) throw RuntimeError("'train' config 'epochs' must be an integer", tr->span);
-                epochs = v.as_int();
-                if (epochs < 0) throw RuntimeError("'train' config 'epochs' must be non-negative", tr->span);
-            } else if (cfg.key == "lr") {
-                if (!v.is_number()) throw RuntimeError("'train' config 'lr' must be a number", tr->span);
-                lr = v.as_double();
-            } else if (cfg.key == "batch") {
-                if (!v.is_int()) throw RuntimeError("'train' config 'batch' must be an integer", tr->span);
-                batch_size = v.as_int();
-            } else {
-                throw RuntimeError("Unknown 'train' configuration key '" + cfg.key +
-                                   "' (supported: optimizer, loss, epochs, lr, batch)", tr->span);
-            }
+            config.emplace_back(cfg.key, eval_expr(cfg.value.get(), env));
         }
-
-        if (opt_name != "adam" && opt_name != "sgd") {
-            throw RuntimeError("Unknown optimizer '" + opt_name + "' in 'train' (supported: adam, sgd)", tr->span);
-        }
-        if (loss_name != "mse" && loss_name != "cross_entropy") {
-            throw RuntimeError("Unknown loss '" + loss_name + "' in 'train' (supported: mse, cross_entropy)", tr->span);
-        }
-
-        try {
-            OptimizerPtr opt = (opt_name == "sgd")
-                ? OptimizerValue::make_sgd(model->parameters(), lr)
-                : OptimizerValue::make_adam(model->parameters(), lr);
-
-            for (int64_t ep = 0; ep < epochs; ++ep) {
-                auto batches = dataset->batches(batch_size, true, static_cast<uint64_t>(42 + ep));
-                for (const auto& [bx, by] : batches) {
-                    opt->zero_grad();
-                    TensorPtr pred = model->forward(bx);
-                    TensorPtr loss = (loss_name == "cross_entropy")
-                        ? tensor_cross_entropy_loss(pred, by)
-                        : tensor_mse_loss(pred, by);
-                    tensor_backward(loss);
-                    opt->step();
-                }
-            }
-        } catch (const std::exception& e) {
-            throw RuntimeError(e.what(), tr->span);
-        }
+        run_declarative_train(tr->model_name, tr->dataset_name, mv, dv, config, tr->span);
     } else {
         throw RuntimeError("Unsupported statement in runtime", stmt->span);
     }
@@ -793,6 +747,110 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
     }
 
     throw RuntimeError("Unsupported expression in runtime", expr->span);
+}
+
+DatasetPtr build_declarative_dataset(const std::string& name,
+                                     const std::vector<std::pair<std::string, Value>>& props,
+                                     const SourceSpan& span) {
+    std::string source_path;
+    bool has_header = true;
+    int64_t label_col = -1;
+    bool do_norm = false;
+    TensorPtr feats, labels;
+    for (const auto& [key, v] : props) {
+        if (key == "source" && v.is_string()) source_path = std::get<std::string>(v.data);
+        else if (key == "header" && v.is_bool()) has_header = std::get<bool>(v.data);
+        else if (key == "label_col" && v.is_int()) label_col = v.as_int();
+        else if (key == "normalize" && v.is_bool()) do_norm = std::get<bool>(v.data);
+        else if (key == "features" && v.is_tensor()) feats = std::get<TensorPtr>(v.data);
+        else if (key == "labels" && v.is_tensor()) labels = std::get<TensorPtr>(v.data);
+    }
+    try {
+        DatasetPtr d_ptr;
+        if (!source_path.empty()) {
+            d_ptr = DatasetValue::load_csv(source_path, has_header, label_col);
+        } else if (feats && labels) {
+            d_ptr = DatasetValue::from_tensors(feats, labels);
+        } else {
+            throw RuntimeError("dataset '" + name + "' requires 'source' CSV path or 'features'+'labels' tensors", span);
+        }
+        if (do_norm) d_ptr = d_ptr->normalize();
+        return d_ptr;
+    } catch (const RuntimeError&) {
+        throw;
+    } catch (const std::exception& e) {
+        throw RuntimeError(e.what(), span);
+    }
+}
+
+void run_declarative_train(const std::string& model_name,
+                           const std::string& dataset_name,
+                           const Value& model_val,
+                           const Value& dataset_val,
+                           const std::vector<std::pair<std::string, Value>>& config,
+                           const SourceSpan& span) {
+    if (!model_val.is_model()) throw RuntimeError("'" + model_name + "' is not a model", span);
+    if (!dataset_val.is_dataset()) throw RuntimeError("'" + dataset_name + "' is not a dataset", span);
+
+    ModelPtr model = std::get<ModelPtr>(model_val.data);
+    DatasetPtr dataset = std::get<DatasetPtr>(dataset_val.data);
+
+    std::string opt_name = "adam";
+    std::string loss_name = "mse";
+    int64_t epochs = 10;
+    double lr = 0.01;
+    int64_t batch_size = dataset->size();
+
+    for (const auto& [key, v] : config) {
+        if (key == "optimizer") {
+            if (!v.is_string()) throw RuntimeError("'train' config 'optimizer' must be a string", span);
+            opt_name = std::get<std::string>(v.data);
+        } else if (key == "loss") {
+            if (!v.is_string()) throw RuntimeError("'train' config 'loss' must be a string", span);
+            loss_name = std::get<std::string>(v.data);
+        } else if (key == "epochs") {
+            if (!v.is_int()) throw RuntimeError("'train' config 'epochs' must be an integer", span);
+            epochs = v.as_int();
+            if (epochs < 0) throw RuntimeError("'train' config 'epochs' must be non-negative", span);
+        } else if (key == "lr") {
+            if (!v.is_number()) throw RuntimeError("'train' config 'lr' must be a number", span);
+            lr = v.as_double();
+        } else if (key == "batch") {
+            if (!v.is_int()) throw RuntimeError("'train' config 'batch' must be an integer", span);
+            batch_size = v.as_int();
+        } else {
+            throw RuntimeError("Unknown 'train' configuration key '" + key +
+                               "' (supported: optimizer, loss, epochs, lr, batch)", span);
+        }
+    }
+
+    if (opt_name != "adam" && opt_name != "sgd") {
+        throw RuntimeError("Unknown optimizer '" + opt_name + "' in 'train' (supported: adam, sgd)", span);
+    }
+    if (loss_name != "mse" && loss_name != "cross_entropy") {
+        throw RuntimeError("Unknown loss '" + loss_name + "' in 'train' (supported: mse, cross_entropy)", span);
+    }
+
+    try {
+        OptimizerPtr opt = (opt_name == "sgd")
+            ? OptimizerValue::make_sgd(model->parameters(), lr)
+            : OptimizerValue::make_adam(model->parameters(), lr);
+
+        for (int64_t ep = 0; ep < epochs; ++ep) {
+            auto batches = dataset->batches(batch_size, true, static_cast<uint64_t>(42 + ep));
+            for (const auto& [bx, by] : batches) {
+                opt->zero_grad();
+                TensorPtr pred = model->forward(bx);
+                TensorPtr loss = (loss_name == "cross_entropy")
+                    ? tensor_cross_entropy_loss(pred, by)
+                    : tensor_mse_loss(pred, by);
+                tensor_backward(loss);
+                opt->step();
+            }
+        }
+    } catch (const std::exception& e) {
+        throw RuntimeError(e.what(), span);
+    }
 }
 
 } // namespace rex

@@ -1,5 +1,6 @@
 #include "vm/vm.hpp"
 #include "runtime/builtins.hpp"
+#include "runtime/gc.hpp"
 #include "runtime/int_math.hpp"
 #include "runtime/nn.hpp"
 
@@ -168,11 +169,18 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
         throw RuntimeError("Bytecode verification failed: " + verr);
     }
 
+    // Destroyed last (after stack, frames, handlers, global_env, and exec guard)
+    // so cyclic objects created during execution are reclaimed before returning.
+    struct VmGcCleanup {
+        ~VmGcCleanup() { (void)gc_collect(); }
+    } gc_cleanup;
+    GcExecGuard gc_exec_guard;
+
     auto global_env = std::make_shared<Environment>();
     struct EnvCleanup {
         std::shared_ptr<Environment> env;
         ~EnvCleanup() {
-            if (env) env->clear();
+            if (env) env->clear_all();
         }
     } global_cleanup{global_env};
     register_all_builtins(global_env);
@@ -191,6 +199,14 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
     std::vector<Value> stack;
     std::vector<CallFrame> frames;
     frames.push_back({"<main>", static_cast<uint32_t>(prog.code.size()), global_env, global_env});
+
+    struct ExceptionHandler {
+        uint32_t catch_ip = 0;
+        size_t frame_depth = 0;
+        size_t stack_depth = 0;
+        std::shared_ptr<Environment> env;
+    };
+    std::vector<ExceptionHandler> handlers;
 
     bool dbg_active = interactive;
     bool step_mode = interactive;
@@ -212,6 +228,18 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
         Value v = std::move(stack.back());
         stack.pop_back();
         return v;
+    };
+    auto unwind_exception = [&](const std::string& message) -> bool {
+        if (handlers.empty()) return false;
+        ExceptionHandler h = std::move(handlers.back());
+        handlers.pop_back();
+        if (h.frame_depth == 0 || h.frame_depth > frames.size() || !h.env) return false;
+        frames.resize(h.frame_depth);
+        frames.back().env = std::move(h.env);
+        if (h.stack_depth <= stack.size()) stack.resize(h.stack_depth);
+        stack.emplace_back(message);
+        ip = h.catch_ip;
+        return true;
     };
 
     while (ip < prog.code.size()) {
@@ -282,6 +310,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
         }
 
         ++ins_count_;
+        try {
         switch (ins.op) {
             case OpCode::NOP:
                 ++ip;
@@ -498,6 +527,9 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
             }
             case OpCode::RETURN: {
                 Value ret = pop();
+                while (!handlers.empty() && handlers.back().frame_depth >= frames.size()) {
+                    handlers.pop_back();
+                }
                 if (frames.size() <= 1) return ret;
                 uint32_t ret_ip = frames.back().return_ip;
                 frames.pop_back();
@@ -507,6 +539,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
             }
             case OpCode::PRINT: {
                 uint32_t argc = ins.a;
+                if (stack.size() < argc) throw RuntimeError("VM stack underflow on PRINT");
                 std::vector<Value> args(argc);
                 for (uint32_t i = argc; i > 0; --i) args[i - 1] = pop();
                 for (size_t i = 0; i < args.size(); ++i) {
@@ -519,6 +552,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
             }
             case OpCode::MAKE_ARRAY: {
                 uint32_t cnt = ins.a;
+                if (stack.size() < cnt) throw RuntimeError("VM stack underflow on MAKE_ARRAY");
                 auto arr = std::make_shared<std::vector<Value>>(cnt);
                 for (uint32_t i = cnt; i > 0; --i) (*arr)[i - 1] = pop();
                 stack.emplace_back(arr);
@@ -527,6 +561,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
             }
             case OpCode::MAKE_MAP: {
                 uint32_t cnt = ins.a;
+                if (static_cast<size_t>(cnt) > stack.size() / 2) throw RuntimeError("VM stack underflow on MAKE_MAP");
                 auto mp = std::make_shared<std::map<std::string, Value>>();
                 std::vector<std::pair<std::string, Value>> pairs(cnt);
                 for (uint32_t i = cnt; i > 0; --i) {
@@ -562,14 +597,24 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                 Value idx = pop();
                 Value target = pop();
                 if (target.is_array() && idx.is_int()) {
-                    auto& arr = *std::get<ArrayPtr>(target.data);
+                    auto arr_ptr = std::get<ArrayPtr>(target.data);
                     int64_t i = std::get<int64_t>(idx.data);
-                    if (i < 0 || static_cast<size_t>(i) >= arr.size()) throw RuntimeError("VM: array index out of bounds");
-                    arr[static_cast<size_t>(i)] = val;
+                    if (i < 0 || static_cast<size_t>(i) >= arr_ptr->size()) throw RuntimeError("VM: array index out of bounds");
+                    const bool may_cycle = value_may_cycle(val);
+                    (*arr_ptr)[static_cast<size_t>(i)] = val;
+                    if (may_cycle) {
+                        gc_track(arr_ptr);
+                        gc_maybe_collect();
+                    }
                     stack.push_back(val);
                 } else if (target.is_map() && idx.is_string()) {
-                    auto& mp = *std::get<MapPtr>(target.data);
-                    mp[std::get<std::string>(idx.data)] = val;
+                    auto mp_ptr = std::get<MapPtr>(target.data);
+                    const bool may_cycle = value_may_cycle(val);
+                    (*mp_ptr)[std::get<std::string>(idx.data)] = val;
+                    if (may_cycle) {
+                        gc_track(mp_ptr);
+                        gc_maybe_collect();
+                    }
                     stack.push_back(val);
                 } else {
                     throw RuntimeError("VM: invalid index assignment");
@@ -600,8 +645,18 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                 } else if (target.is_struct()) {
                     const auto& st = std::get<StructPtr>(target.data);
                     auto it = st->fields.find(mem);
-                    if (it == st->fields.end()) throw RuntimeError("VM: unknown struct field '" + mem + "'");
+                    if (it == st->fields.end()) throw RuntimeError("Struct '" + st->type_name + "' has no field '" + mem + "'");
                     stack.push_back(it->second);
+                } else if (target.is_module()) {
+                    const auto& mod = std::get<ModuleNamespacePtr>(target.data);
+                    auto it = mod->exports.find(mem);
+                    if (it == mod->exports.end()) throw RuntimeError("'" + mod->name + "' has no member '" + mem + "'");
+                    Value v = it->second;
+                    if (v.is_function()) {
+                        auto& fv = std::get<FunctionValue>(v.data);
+                        if (!fv.closure) fv.closure = fv.weak_closure.lock();
+                    }
+                    stack.push_back(std::move(v));
                 } else {
                     throw RuntimeError("VM: invalid member access '." + mem + "'");
                 }
@@ -609,8 +664,9 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                 break;
             }
             case OpCode::ITER_NEXT: {
-                // REX-v4.1.0 P2. Stack: [.., iterable, index].
-                // Yields [.., index', elem] while in range, else [.., index', null].
+                // Stack: [.., iterable, index].
+                // Legacy (a == 0): yields [.., index', elem] or [.., index', null].
+                // v3 (a == 1): yields [.., index', elem, true] or [.., false] so null elements do not stop the loop.
                 if (stack.size() < 2) throw RuntimeError("VM: ITER_NEXT stack underflow");
                 Value idx_v = pop();
                 Value iter_v = pop();
@@ -622,11 +678,20 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                 }
                 const auto& items = *std::get<ArrayPtr>(iter_v.data);
                 int64_t i = std::get<int64_t>(idx_v.data);
-                if (i < 0 || static_cast<size_t>(i) >= items.size()) {
-                    stack.push_back(Value(static_cast<int64_t>(i)));
-                    stack.push_back(Value{}); // NULL sentinel -> loop ends
+                const bool exhausted = (i < 0 || static_cast<size_t>(i) >= items.size());
+                if (ins.a == 1) {
+                    if (exhausted) {
+                        stack.emplace_back(false);
+                    } else {
+                        stack.emplace_back(static_cast<int64_t>(i + 1));
+                        stack.push_back(items[static_cast<size_t>(i)]);
+                        stack.emplace_back(true);
+                    }
+                } else if (exhausted) {
+                    stack.emplace_back(static_cast<int64_t>(i));
+                    stack.emplace_back(); // legacy NULL sentinel -> loop ends
                 } else {
-                    stack.push_back(Value(static_cast<int64_t>(i + 1)));
+                    stack.emplace_back(static_cast<int64_t>(i + 1));
                     stack.push_back(items[static_cast<size_t>(i)]);
                 }
                 ++ip;
@@ -668,7 +733,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                         throw RuntimeError("VM: unsupported model layer '" + bc_layer.name + "'");
                     }
                 }
-                frames.back().env->define(bc_model.name,
+                frames.back().env->define(prog.names[ins.a],
                                           Value(ModelValue::create(bc_model.name, std::move(layers))),
                                           false);
                 ++ip;
@@ -697,8 +762,154 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                 ++ip;
                 break;
             }
+            case OpCode::MEMBER_SET: {
+                Value val = pop();
+                Value target = pop();
+                const std::string& mem = prog.names[ins.a];
+                if (!target.is_struct()) {
+                    throw RuntimeError("Field assignment requires a struct instance");
+                }
+                auto st = std::get<StructPtr>(target.data);
+                auto it = st->fields.find(mem);
+                if (it == st->fields.end()) {
+                    throw RuntimeError("Struct '" + st->type_name + "' has no field '" + mem + "'");
+                }
+                const bool may_cycle = value_may_cycle(val);
+                it->second = val;
+                if (may_cycle) {
+                    gc_track(st);
+                    gc_maybe_collect();
+                }
+                stack.push_back(std::move(val));
+                ++ip;
+                break;
+            }
+            case OpCode::MAKE_STRUCT: {
+                uint32_t cnt = ins.b;
+                if (static_cast<size_t>(cnt) > stack.size() / 2) {
+                    throw RuntimeError("VM stack underflow on MAKE_STRUCT");
+                }
+                auto st = std::make_shared<StructInstance>();
+                st->type_name = prog.names[ins.a];
+                std::vector<std::pair<std::string, Value>> pairs(cnt);
+                for (uint32_t i = cnt; i > 0; --i) {
+                    Value v = pop();
+                    Value k = pop();
+                    pairs[i - 1] = {k.to_string(), std::move(v)};
+                }
+                for (auto& p : pairs) st->fields[p.first] = std::move(p.second);
+                stack.emplace_back(std::move(st));
+                ++ip;
+                break;
+            }
+            case OpCode::MAKE_ENUM: {
+                uint32_t cnt = ins.b;
+                if (stack.size() < cnt) {
+                    throw RuntimeError("VM stack underflow on MAKE_ENUM");
+                }
+                auto ns = std::make_shared<ModuleNamespace>();
+                ns->name = prog.names[ins.a];
+                std::vector<std::string> variants(cnt);
+                for (uint32_t i = cnt; i > 0; --i) {
+                    variants[i - 1] = pop().to_string();
+                }
+                for (size_t i = 0; i < variants.size(); ++i) {
+                    ns->exports[variants[i]] = Value(EnumValue{ns->name, variants[i], static_cast<int64_t>(i)});
+                }
+                stack.emplace_back(std::move(ns));
+                ++ip;
+                break;
+            }
+            case OpCode::MAKE_MODULE: {
+                uint32_t cnt = ins.b;
+                if (static_cast<size_t>(cnt) > stack.size() / 2) {
+                    throw RuntimeError("VM stack underflow on MAKE_MODULE");
+                }
+                auto ns = std::make_shared<ModuleNamespace>();
+                ns->name = prog.names[ins.a];
+                std::vector<std::pair<std::string, Value>> pairs(cnt);
+                for (uint32_t i = cnt; i > 0; --i) {
+                    Value v = pop();
+                    Value k = pop();
+                    pairs[i - 1] = {k.to_string(), std::move(v)};
+                }
+                for (auto& p : pairs) ns->exports[p.first] = std::move(p.second);
+                stack.emplace_back(std::move(ns));
+                ++ip;
+                break;
+            }
+            case OpCode::INFER: {
+                Value iv = pop();
+                Value mv = pop();
+                if (!mv.is_model() || !iv.is_tensor()) {
+                    throw RuntimeError("'infer' requires a model and a tensor input");
+                }
+                try {
+                    stack.emplace_back(std::get<ModelPtr>(mv.data)->forward(std::get<TensorPtr>(iv.data)));
+                } catch (const RuntimeError&) {
+                    throw;
+                } catch (const std::exception& err) {
+                    throw RuntimeError(err.what());
+                }
+                ++ip;
+                break;
+            }
+            case OpCode::TRY_BEGIN: {
+                handlers.push_back(ExceptionHandler{ins.a, frames.size(), stack.size(), frames.back().env});
+                ++ip;
+                break;
+            }
+            case OpCode::TRY_END: {
+                if (handlers.empty()) {
+                    throw RuntimeError("VM: TRY_END without matching TRY_BEGIN");
+                }
+                handlers.pop_back();
+                ++ip;
+                break;
+            }
+            case OpCode::THROW: {
+                Value v = pop();
+                throw RuntimeError(v.to_string());
+            }
+            case OpCode::DATASET_DECL: {
+                uint32_t cnt = ins.b;
+                if (static_cast<size_t>(cnt) > stack.size() / 2) {
+                    throw RuntimeError("VM stack underflow on DATASET_DECL");
+                }
+                std::vector<std::pair<std::string, Value>> props(cnt);
+                for (uint32_t i = cnt; i > 0; --i) {
+                    Value v = pop();
+                    Value k = pop();
+                    props[i - 1] = {k.to_string(), std::move(v)};
+                }
+                stack.emplace_back(build_declarative_dataset(prog.names[ins.a], props));
+                ++ip;
+                break;
+            }
+            case OpCode::TRAIN: {
+                uint32_t cnt = ins.a;
+                if (stack.size() < 4 || static_cast<size_t>(cnt) > (stack.size() - 4) / 2) {
+                    throw RuntimeError("VM stack underflow on TRAIN");
+                }
+                std::vector<std::pair<std::string, Value>> cfg(cnt);
+                for (uint32_t i = cnt; i > 0; --i) {
+                    Value v = pop();
+                    Value k = pop();
+                    cfg[i - 1] = {k.to_string(), std::move(v)};
+                }
+                std::string ds_name = pop().to_string();
+                std::string model_name = pop().to_string();
+                Value dv = pop();
+                Value mv = pop();
+                run_declarative_train(model_name, ds_name, mv, dv, cfg);
+                ++ip;
+                break;
+            }
             case OpCode::HALT:
                 return stack.empty() ? Value{} : stack.back();
+        }
+        } catch (const RuntimeError& err) {
+            if (!unwind_exception(err.what())) throw;
         }
     }
     return stack.empty() ? Value{} : stack.back();

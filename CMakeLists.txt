@@ -79,6 +79,7 @@ set(REX_RUNTIME_SOURCES
   src/runtime/net.cpp
   src/runtime/data_net_v4.cpp
   src/runtime/value.cpp
+  src/runtime/gc.cpp
   src/runtime/builtins.cpp
   src/runtime/builtins_v2.cpp
   src/runtime/builtins_v4.cpp

@@ -2,6 +2,8 @@
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
 #include "pkg/pkg_manager.hpp"
+#include "runtime/data_net_v4.hpp"
+#include "runtime/ffi_onnx.hpp"
 #include "runtime/json.hpp"
 #include "runtime/persist.hpp"
 #include "vm/bytecode.hpp"
@@ -72,7 +74,7 @@ int main(int argc, char** argv) {
     using Clock = std::chrono::steady_clock;
     const auto phase_deadline = [&]() -> std::optional<Clock::time_point> {
         if (!duration) return std::nullopt;
-        return Clock::now() + *duration / 5;
+        return Clock::now() + *duration / 6;
     };
     const auto before_deadline = [](const std::optional<Clock::time_point>& deadline) {
         return !deadline || Clock::now() < *deadline;
@@ -80,7 +82,7 @@ int main(int argc, char** argv) {
     const auto should_continue = [&](std::uint64_t iteration, const std::optional<Clock::time_point>& deadline) {
         return duration ? before_deadline(deadline) : iteration < iters;
     };
-    std::array<std::uint64_t, 5> completed{};
+    std::array<std::uint64_t, 6> completed{};
 
     // 1. Fuzz Lexer + Parser
     std::vector<std::string> rex_seeds = {
@@ -127,7 +129,7 @@ int main(int argc, char** argv) {
         size_t n_ops = rng() % 32;
         for (size_t k = 0; k < n_ops; ++k) {
             rex::BcInstruction ins;
-            ins.op = static_cast<rex::OpCode>(rng() % 40);
+            ins.op = static_cast<rex::OpCode>(rng() % 64);
             ins.a = static_cast<uint32_t>(rng() % 16);
             ins.b = static_cast<uint32_t>(rng() % 16);
             ins.line = static_cast<int32_t>(rng() % 100);
@@ -192,16 +194,82 @@ int main(int argc, char** argv) {
         ++completed[4];
     }
 
+    // 6. Fuzz ONNX protobuf, REXD, PPM, WAV, and JSONL loaders
+    fs::path onnx_f = tmp / "fuzz.onnx";
+    fs::path rexd_f = tmp / "fuzz.rexd";
+    fs::path ppm_f = tmp / "fuzz.ppm";
+    fs::path wav_f = tmp / "fuzz.wav";
+    fs::path jsonl_f = tmp / "fuzz.jsonl";
+    auto minimal_onnx = rex::ModelValue::create("m", {rex::Layer::make_linear(2, 1), rex::Layer::make_activation(rex::LayerKind::ReLU)});
+    rex::export_onnx_binary(minimal_onnx, onnx_f.string());
+    std::string onnx_seed;
+    {
+        std::ifstream f(onnx_f, std::ios::binary);
+        onnx_seed.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    auto minimal_ds = rex::DatasetValue::from_tensors(
+        rex::Tensor::zeros({2, 2}, rex::DType::F32, false),
+        rex::Tensor::zeros({2}, rex::DType::F32, false));
+    rex::dataset_save_rexd(minimal_ds, rexd_f.string());
+    std::string rexd_seed;
+    {
+        std::ifstream f(rexd_f, std::ios::binary);
+        rexd_seed.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    const std::vector<std::string> onnx_seeds = {onnx_seed, std::string("\x08\x07\x3a\x00", 4)};
+    const std::vector<std::string> rexd_seeds = {rexd_seed, std::string("REXD\x01\x00\x00\x00", 8) + std::string(32, '\x00')};
+    const std::vector<std::string> ppm_seeds = {
+        std::string("P6\n1 1\n255\n\x00\x80\xff", 14),
+        "P3\n1 1\n255\n10 20 30\n",
+        "P6 99999999 99999999 255\n"
+    };
+    std::string wav_seed(48, '\x00');
+    wav_seed.replace(0, 4, "RIFF");
+    wav_seed[4] = 40;
+    wav_seed.replace(8, 4, "WAVE");
+    wav_seed.replace(12, 4, "fmt ");
+    wav_seed[16] = 16; wav_seed[20] = 1; wav_seed[22] = 1;
+    wav_seed[24] = 0x40; wav_seed[25] = 0x1F; wav_seed[32] = 2; wav_seed[34] = 16;
+    wav_seed.replace(36, 4, "data");
+    wav_seed[40] = 4;
+    const std::vector<std::string> wav_seeds = {wav_seed};
+    const std::vector<std::string> jsonl_seeds = {"{\"x\": 1.0, \"y\": 0}\n{\"x\": 2.5, \"y\": 1}\n", "{}\n"};
+
+    auto write_file_bytes = [](const fs::path& p, const std::string& data) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+    };
+    const auto data_deadline = phase_deadline();
+    for (std::uint64_t i = 0; should_continue(i, data_deadline); ++i) {
+        write_file_bytes(onnx_f, mutate_bytes(rng, onnx_seeds, 512));
+        try { (void)rex::import_onnx_binary(onnx_f.string()); } catch (...) {}
+
+        write_file_bytes(rexd_f, mutate_bytes(rng, rexd_seeds, 256));
+        try { (void)rex::dataset_load_rexd(rexd_f.string()); } catch (...) {}
+
+        write_file_bytes(ppm_f, mutate_bytes(rng, ppm_seeds, 128));
+        try { (void)rex::load_ppm_image(ppm_f.string()); } catch (...) {}
+
+        write_file_bytes(wav_f, mutate_bytes(rng, wav_seeds, 128));
+        try { (void)rex::load_wav_audio(wav_f.string()); } catch (...) {}
+
+        write_file_bytes(jsonl_f, mutate_bytes(rng, jsonl_seeds, 128));
+        try { (void)rex::dataset_load_jsonl(jsonl_f.string(), {"x"}, "y"); } catch (...) {}
+
+        ++completed[5];
+    }
+
     fs::remove_all(tmp);
     std::uint64_t total_rounds = 0;
     for (std::uint64_t count : completed) total_rounds += count;
     std::cout << "REX fuzzing completed " << total_rounds
-              << " deterministic rounds across 5 targets "
+              << " deterministic rounds across 6 targets "
               << "(lexer/parser " << completed[0]
               << ", JSON " << completed[1]
               << ", bytecode " << completed[2]
               << ", binary loaders " << completed[3]
-              << ", manifest " << completed[4] << ")";
+              << ", manifest " << completed[4]
+              << ", ONNX/data " << completed[5] << ")";
     if (duration) std::cout << " within a " << duration->count() << "-second budget";
     std::cout << ".\n";
     return 0;

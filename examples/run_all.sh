@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check and run every REX example from the repository root, and verify VM parity
-# for VM-compatible examples. Requires no Python or external tools beyond bash.
+# across every runnable example. Requires no Python or external tools beyond bash.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,8 +22,8 @@ fi
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rex_examples.XXXXXX")"
 cleanup() {
     rm -rf "$TMP_DIR"
-    rm -f "$REPO_ROOT/rex_xor_example.rexm" "$REPO_ROOT/iris_classifier.rexm"
-    rm -f /tmp/rex_v4_example.onnx /tmp/rex_v4_example.rexd
+    rm -f "$REPO_ROOT/rex_xor_example.rexm" "$REPO_ROOT/iris_classifier.rexm" \
+          "$REPO_ROOT/rex_v4_example.onnx" "$REPO_ROOT/rex_v4_example.rexd"
 }
 trap cleanup EXIT
 
@@ -98,22 +98,22 @@ run_check_only "examples/02_modules/assert_utils.rex"
 # 01_basics
 run_example "examples/01_basics/hello.rex" "vm-exact"
 run_example "examples/01_basics/pipeline.rex" "vm-exact"
-run_example "examples/01_basics/language_features.rex" "interp"
+run_example "examples/01_basics/language_features.rex" "vm-exact"
 run_example "examples/01_basics/closures_and_recursion.rex" "vm-exact"
 run_example "examples/01_basics/option_result.rex" "vm-exact"
-run_example "examples/01_basics/collections_and_json.rex" "interp"
+run_example "examples/01_basics/collections_and_json.rex" "vm-exact"
 
 # 02_modules
 run_example "examples/02_modules/main.rex" "vm-exact"
-run_example "examples/02_modules/aliased_main.rex" "interp"
+run_example "examples/02_modules/aliased_main.rex" "vm-exact"
 
 # 03_tensors_and_ml
 run_example "examples/03_tensors_and_ml/tensors_autograd.rex" "vm-exact"
-run_example "examples/03_tensors_and_ml/dtypes_and_broadcasting.rex" "interp"
+run_example "examples/03_tensors_and_ml/dtypes_and_broadcasting.rex" "vm-exact"
 run_example "examples/03_tensors_and_ml/gradient_descent.rex" "vm-exact"
-run_example "examples/03_tensors_and_ml/train_xor.rex" "interp"
-run_example "examples/03_tensors_and_ml/csv_dataset_train.rex" "interp"
-run_example "examples/03_tensors_and_ml/train_iris.rex" "interp"
+run_example "examples/03_tensors_and_ml/train_xor.rex" "vm-exact"
+run_example "examples/03_tensors_and_ml/csv_dataset_train.rex" "vm-exact"
+run_example "examples/03_tensors_and_ml/train_iris.rex" "vm-exact"
 run_example "examples/03_tensors_and_ml/cnn_and_schedulers.rex" "vm-exit"
 run_example "examples/03_tensors_and_ml/transformer_attention.rex" "vm-exact"
 
