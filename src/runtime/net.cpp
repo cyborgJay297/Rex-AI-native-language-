@@ -43,16 +43,38 @@ std::string to_lower(std::string s) {
     return s;
 }
 
-bool has_complete_content_length_response(const std::string& raw) {
-    const size_t header_end = raw.find("\r\n\r\n");
-    if (header_end == std::string::npos) return false;
-    std::istringstream headers(raw.substr(0, header_end));
+bool has_complete_content_length_response(const std::string& raw, bool is_head = false) {
+    size_t hdr_start = 0;
+    size_t header_end = std::string::npos;
+    int status = 0;
+    int interim = 0;
+    while (true) {
+        header_end = raw.find("\r\n\r\n", hdr_start);
+        if (header_end == std::string::npos) return false;
+        size_t line_end = raw.find("\r\n", hdr_start);
+        if (line_end == std::string::npos || line_end > header_end) line_end = header_end;
+        std::istringstream sls(raw.substr(hdr_start, line_end - hdr_start));
+        std::string proto;
+        status = 0;
+        sls >> proto >> status;
+        if (status >= 100 && status < 200 && status != 101) {
+            if (++interim > 16) return false;
+            hdr_start = header_end + 4;
+            continue;
+        }
+        break;
+    }
+    if (is_head || status == 204 || status == 304) return true;
+    std::istringstream headers(raw.substr(hdr_start, header_end - hdr_start));
     std::string line;
     std::optional<size_t> content_length;
     while (std::getline(headers, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const size_t colon = line.find(':');
-        if (colon == std::string::npos || to_lower(line.substr(0, colon)) != "content-length") continue;
+        if (colon == std::string::npos) continue;
+        const std::string key = to_lower(line.substr(0, colon));
+        if (key == "transfer-encoding") return false;
+        if (key != "content-length") continue;
         if (content_length) return false;
         std::string value = line.substr(colon + 1);
         const size_t first = value.find_first_not_of(" \t");
@@ -64,7 +86,7 @@ bool has_complete_content_length_response(const std::string& raw) {
         if (ec != std::errc{} || end != value.data() + value.size()) return false;
         content_length = parsed;
     }
-    return content_length && raw.size() - (header_end + 4) == *content_length;
+    return content_length && raw.size() - (header_end + 4) >= *content_length;
 }
 
 bool has_forbidden_url_char(const std::string& s) {
@@ -101,23 +123,39 @@ bool has_forbidden_header_value_char(const std::string& s) {
     return false;
 }
 
-ParsedUrl parse_url(const std::string& raw) {
-    if (has_forbidden_url_char(raw)) {
+ParsedUrl parse_url(const std::string& raw_in) {
+    if (has_forbidden_url_char(raw_in)) {
         throw std::runtime_error("Invalid URL: contains whitespace or control characters");
     }
+    // Strip URL fragment (#...) before sending requests on the wire (RFC 3986 / RFC 9110).
+    const size_t hash_pos = raw_in.find('#');
+    const std::string raw = (hash_pos == std::string::npos) ? raw_in : raw_in.substr(0, hash_pos);
+
     ParsedUrl u;
     auto pos = raw.find("://");
-    if (pos == std::string::npos) throw std::runtime_error("Invalid URL (missing scheme): " + raw);
+    if (pos == std::string::npos) throw std::runtime_error("Invalid URL (missing scheme): " + raw_in);
     u.scheme = to_lower(raw.substr(0, pos));
     if (u.scheme != "http" && u.scheme != "https") {
         throw std::runtime_error("Unsupported URL scheme '" + u.scheme + "' (only http and https are supported)");
     }
     size_t host_start = pos + 3;
     size_t path_pos = raw.find('/', host_start);
-    std::string authority = (path_pos == std::string::npos) ? raw.substr(host_start) : raw.substr(host_start, path_pos - host_start);
-    u.path_and_query = (path_pos == std::string::npos) ? "/" : raw.substr(path_pos);
+    size_t query_pos = raw.find('?', host_start);
+    size_t auth_end = std::min(path_pos, query_pos);
+    std::string authority = (auth_end == std::string::npos) ? raw.substr(host_start) : raw.substr(host_start, auth_end - host_start);
+    if (auth_end == std::string::npos) {
+        u.path_and_query = "/";
+    } else if (raw[auth_end] == '?') {
+        u.path_and_query = "/" + raw.substr(auth_end);
+    } else {
+        u.path_and_query = raw.substr(auth_end);
+    }
 
-    if (authority.empty()) throw std::runtime_error("Invalid URL (empty host): " + raw);
+    // Strip optional userinfo@ from authority instead of passing it to DNS/Host.
+    if (auto at_pos = authority.rfind('@'); at_pos != std::string::npos) {
+        authority = authority.substr(at_pos + 1);
+    }
+    if (authority.empty()) throw std::runtime_error("Invalid URL (empty host): " + raw_in);
 
     // Handle IPv6 [::1]:port or host:port
     if (authority.front() == '[') {
@@ -152,9 +190,11 @@ ParsedUrl parse_url(const std::string& raw) {
 
 std::string append_query_params(const std::string& url, const std::map<std::string, std::string>& qp) {
     if (qp.empty()) return url;
+    const size_t hash_pos = url.find('#');
+    const std::string base = (hash_pos == std::string::npos) ? url : url.substr(0, hash_pos);
     std::ostringstream oss;
-    oss << url;
-    oss << (url.find('?') == std::string::npos ? '?' : '&');
+    oss << base;
+    oss << (base.find('?') == std::string::npos ? '?' : '&');
     bool first = true;
     for (const auto& [k, v] : qp) {
         if (!first) oss << '&';
@@ -164,9 +204,34 @@ std::string append_query_params(const std::string& url, const std::map<std::stri
     return oss.str();
 }
 
-std::string resolve_redirect_url(const std::string& location, const std::string& base_url) {
-    if (location.rfind("http://", 0) == 0 || location.rfind("https://", 0) == 0) {
-        return location;
+std::string trim_http_ows(const std::string& s) {
+    size_t first = s.find_first_not_of(" \t");
+    if (first == std::string::npos) return "";
+    size_t last = s.find_last_not_of(" \t");
+    return s.substr(first, last - first + 1);
+}
+
+std::string resolve_redirect_url(const std::string& raw_location, const std::string& base_url) {
+    const std::string location = trim_http_ows(raw_location);
+    // Reject absolute URIs with non-HTTP(S) schemes (e.g. file:, data:, javascript:, ftp:).
+    const size_t colon = location.find(':');
+    const size_t delim = location.find_first_of("/?#");
+    if (colon != std::string::npos && colon > 0 && (delim == std::string::npos || colon < delim)) {
+        bool valid_scheme = std::isalpha(static_cast<unsigned char>(location[0])) != 0;
+        for (size_t i = 1; i < colon && valid_scheme; ++i) {
+            unsigned char c = static_cast<unsigned char>(location[i]);
+            valid_scheme = std::isalnum(c) != 0 || c == '+' || c == '-' || c == '.';
+        }
+        if (valid_scheme) {
+            const std::string scheme = to_lower(location.substr(0, colon));
+            if (scheme != "http" && scheme != "https") {
+                throw std::runtime_error("Unsupported redirect URL scheme '" + scheme + "' (only http and https are supported)");
+            }
+            if (location.compare(colon, 3, "://") != 0) {
+                throw std::runtime_error("Invalid redirect URL: " + location);
+            }
+            return location;
+        }
     }
     ParsedUrl base = parse_url(base_url);
     std::string host = base.host.find(':') != std::string::npos ? "[" + base.host + "]" : base.host;
@@ -175,9 +240,12 @@ std::string resolve_redirect_url(const std::string& location, const std::string&
         (base.scheme == "https" && base.port != "443")) {
         prefix += ":" + base.port;
     }
+    if (location.rfind("//", 0) == 0) return base.scheme + ":" + location;
     if (!location.empty() && location[0] == '/') return prefix + location;
 
     std::string base_path = base.path_and_query;
+    size_t qpos = base_path.find('?');
+    if (qpos != std::string::npos) base_path.erase(qpos);
     size_t slash = base_path.rfind('/');
     std::string dir = (slash == std::string::npos) ? "/" : base_path.substr(0, slash + 1);
     return prefix + dir + location;
@@ -249,6 +317,10 @@ std::string ssl_last_error() {
 HttpResponse perform_single_http(const HttpRequest& req, const std::string& full_url) {
     if (!is_http_token(req.method)) {
         throw std::runtime_error("Invalid HTTP request method");
+    }
+    std::string method = req.method;
+    for (char& ch : method) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
     }
     for (const auto& [k, v] : req.headers) {
         if (!is_http_token(k)) {
@@ -325,7 +397,7 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
 
         // Build HTTP/1.1 request
         std::ostringstream req_ss;
-        req_ss << req.method << " " << u.path_and_query << " HTTP/1.1\r\n";
+        req_ss << method << " " << u.path_and_query << " HTTP/1.1\r\n";
         bool has_conn = false, has_ua = false;
         for (const auto& [k, v] : req.headers) {
             std::string lk = to_lower(k);
@@ -371,10 +443,11 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
                     throw std::runtime_error("HTTP response exceeded max_response_bytes limit");
                 }
                 raw.append(buf, static_cast<size_t>(n));
+                if (has_complete_content_length_response(raw, method == "HEAD")) break;
             } else if (ssl) {
                 int ssl_error = SSL_get_error(ssl, static_cast<int>(n));
                 if (ssl_error == SSL_ERROR_ZERO_RETURN || (ssl_error == SSL_ERROR_SYSCALL && n == 0)) break;
-                if (ssl_error == SSL_ERROR_SSL && has_complete_content_length_response(raw)) break;
+                if (ssl_error == SSL_ERROR_SSL && has_complete_content_length_response(raw, method == "HEAD")) break;
                 throw std::runtime_error("HTTP response read failed or timed out: " + ssl_last_error());
             } else if (n == 0) {
                 break;
@@ -384,11 +457,33 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
         }
         cleanup();
 
-        auto hdr_end = raw.find("\r\n\r\n");
-        if (hdr_end == std::string::npos) {
-            throw std::runtime_error("Malformed HTTP response (missing header terminator)");
+        // Skip 1xx informational responses (except 101 Switching Protocols) per RFC 9110.
+        size_t hdr_start = 0;
+        size_t hdr_end = std::string::npos;
+        int interim_count = 0;
+        while (true) {
+            hdr_end = raw.find("\r\n\r\n", hdr_start);
+            if (hdr_end == std::string::npos) {
+                throw std::runtime_error(interim_count > 0
+                    ? "Malformed HTTP response (missing final headers after 1xx)"
+                    : "Malformed HTTP response (missing header terminator)");
+            }
+            size_t line_end = raw.find("\r\n", hdr_start);
+            if (line_end == std::string::npos || line_end > hdr_end) line_end = hdr_end;
+            std::istringstream sls(raw.substr(hdr_start, line_end - hdr_start));
+            std::string proto;
+            int st = 0;
+            sls >> proto >> st;
+            if (st >= 100 && st < 200 && st != 101) {
+                if (++interim_count > 16) {
+                    throw std::runtime_error("Too many 1xx informational HTTP responses");
+                }
+                hdr_start = hdr_end + 4;
+                continue;
+            }
+            break;
         }
-        std::string hdr_block = raw.substr(0, hdr_end);
+        std::string hdr_block = raw.substr(hdr_start, hdr_end - hdr_start);
         std::string body_raw = raw.substr(hdr_end + 4);
 
         HttpResponse resp;
@@ -415,9 +510,7 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
             auto colon = hline.find(':');
             if (colon == std::string::npos) continue;
             std::string k = hline.substr(0, colon);
-            std::string v = hline.substr(colon + 1);
-            size_t vs = v.find_first_not_of(" \t");
-            v = (vs == std::string::npos) ? "" : v.substr(vs);
+            std::string v = trim_http_ows(hline.substr(colon + 1));
             std::string lk = to_lower(k);
             resp.headers[lk] = v;
             if (lk == "transfer-encoding" && to_lower(v).find("chunked") != std::string::npos) {
@@ -441,15 +534,20 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
             }
         }
 
-        if (req.method == "HEAD") {
+        if (method == "HEAD") {
             resp.body.clear();
         } else if (is_chunked) {
             resp.body = decode_chunked(body_raw);
         } else {
             const bool status_has_no_body = (resp.status >= 100 && resp.status < 200) ||
                                             resp.status == 204 || resp.status == 304;
-            if (!status_has_no_body && content_length && body_raw.size() != *content_length) {
-                throw std::runtime_error("Incomplete HTTP response body (Content-Length mismatch)");
+            if (!status_has_no_body && content_length) {
+                if (body_raw.size() < *content_length) {
+                    throw std::runtime_error("Incomplete HTTP response body (Content-Length mismatch)");
+                }
+                if (body_raw.size() > *content_length) {
+                    body_raw.resize(*content_length);
+                }
             }
             resp.body = std::move(body_raw);
         }
@@ -599,15 +697,14 @@ HttpResponse http_request(const HttpRequest& req) {
             ParsedUrl next = parse_url(next_url);
             if (!same_origin(base, next)) {
                 for (auto it = cur_req.headers.begin(); it != cur_req.headers.end(); ) {
-                    std::string lk = to_lower(it->first);
-                    if (lk == "authorization" || lk == "proxy-authorization" || lk == "cookie") {
+                    if (is_sensitive_header(it->first)) {
                         it = cur_req.headers.erase(it);
                     } else {
                         ++it;
                     }
                 }
             }
-            if (resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_req.method == "POST")) {
+            if (resp.status == 303 || ((resp.status == 301 || resp.status == 302) && to_lower(cur_req.method) == "post")) {
                 cur_req.method = "GET";
                 cur_req.body.clear();
             }

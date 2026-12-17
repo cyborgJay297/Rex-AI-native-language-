@@ -1,5 +1,7 @@
 #include "frontend/diagnostics.hpp"
+#include "frontend/lexer.hpp"
 #include "frontend/module.hpp"
+#include "frontend/parser.hpp"
 #include "frontend/sema.hpp"
 #include "pkg/pkg_manager.hpp"
 #include "runtime/cpu_backend.hpp"
@@ -118,6 +120,7 @@ RunResult run_rex_v4(const std::string& src, bool use_vm = false) {
         r.ok = true;
         r.stdout_text = out.str();
     } catch (const std::exception& e) {
+        r.stdout_text = out.str();
         r.diags_text += e.what();
         r.ok = false;
     }
@@ -2272,6 +2275,363 @@ void run_v4_tests(int& passed, int& failed) {
                 "}\n",
                 "caught\n",
                 "Phase 1 (15j): invalid dynamic model layer arguments raise catchable RuntimeError");
+        }
+
+        // ---- 16a-16l: v4.2.1 regression tests (Batches 1-3) ----
+        {
+            // 16a: Uncaught throw reports RuntimeError (no abort), preserves prior stdout, and
+            // print() buffers arguments before writing so a failing arg emits no partial line.
+            auto ti = run_rex_v4("print(\"before\")\nthrow \"boom\"\n", false);
+            auto tv = run_rex_v4("print(\"before\")\nthrow \"boom\"\n", true);
+            check(!ti.ok && !tv.ok && ti.stdout_text == "before\n" && tv.stdout_text == "before\n",
+                  "v4.2.1 (16a): uncaught throw fails cleanly and flushes prior stdout on interpreter & VM");
+
+            auto pi = run_rex_v4("print(\"partial\", 1 / 0)\n", false);
+            auto pv = run_rex_v4("print(\"partial\", 1 / 0)\n", true);
+            check(!pi.ok && !pv.ok && pi.stdout_text.empty() && pv.stdout_text.empty(),
+                  "v4.2.1 (16a): print() emits no partial output when an argument throws");
+
+            // Uncaught throw inside future_spawn surfaces as a catchable RuntimeError on await
+            int64_t f_id = rex::future_spawn([]() -> rex::Value {
+                rex::DiagnosticEngine diags;
+                rex::Lexer lex("async.rex", "throw \"async-boom\"\n", diags);
+                rex::Parser parser(lex.tokenize(), diags);
+                auto prog = parser.parse();
+                std::ostringstream oss;
+                rex::Interpreter interp(oss);
+                interp.execute(prog);
+                return rex::Value{};
+            });
+            bool caught_rt = false;
+            std::string caught_msg;
+            try {
+                (void)rex::future_await(f_id);
+            } catch (const rex::RuntimeError& e) {
+                caught_rt = true;
+                caught_msg = e.what();
+            }
+            check(caught_rt && caught_msg.find("async-boom") != std::string::npos,
+                  "v4.2.1 (16a): uncaught throw inside future_spawn surfaces as RuntimeError");
+        }
+
+        {
+            // 16b: Autograd continuity across clone, to_dtype, tensor_to_device, tensor_scatter
+            // (including duplicate-index last-write-wins), and tensor_param leaf detachment.
+            auto x = rex::Tensor::from_flat({2}, {2.0, 3.0}, rex::DType::F32, true);
+            auto xc = x->clone();
+            auto loss = rex::tensor_sum(rex::tensor_mul(xc, rex::Tensor::from_flat({2}, {4.0, 5.0}, rex::DType::F32, false)));
+            rex::tensor_backward(loss);
+            auto xg = x->grad_tensor();
+            check(xg && std::fabs(xg->get_flat(0) - 4.0) < 1e-5 &&
+                      std::fabs(xg->get_flat(1) - 5.0) < 1e-5,
+                  "v4.2.1 (16b): Tensor::clone preserves autograd backward pass");
+
+            auto ag = run_rex_v4(
+                "let x = tensor_param(tensor_from([2.0, 3.0]))\n"
+                "backward(sum(to_dtype(x, \"f64\") * 3.0))\n"
+                "print(t_get(grad(x), [0]), t_get(grad(x), [1]))\n"
+                "zero_grad(x)\n"
+                "backward(sum(tensor_to_device(x, \"cpu\") * 5.0))\n"
+                "print(t_get(grad(x), [0]), t_get(grad(x), [1]))\n"
+                "let p = tensor_param(x * 2.0)\n"
+                "backward(sum(p * 3.0))\n"
+                "print(t_get(grad(p), [0]), t_get(grad(x), [0]))\n"
+                "let base = tensor_param(tensor_from([[1.0, 2.0], [3.0, 4.0]]))\n"
+                "let src = tensor_param(tensor_from([[10.0, 20.0], [30.0, 40.0]]))\n"
+                "let idx = tensor_from([[1, 1], [0, 1]], \"i64\")\n"
+                "let sc = tensor_scatter(base, 1, idx, src)\n"
+                "let w = tensor_from([[1.0, 2.0], [3.0, 4.0]])\n"
+                "backward(sum(sc * w))\n"
+                "print(t_get(grad(base), [0, 0]), t_get(grad(base), [0, 1]), t_get(grad(base), [1, 0]), t_get(grad(base), [1, 1]))\n"
+                "print(t_get(grad(src), [0, 0]), t_get(grad(src), [0, 1]), t_get(grad(src), [1, 0]), t_get(grad(src), [1, 1]))\n",
+                false);
+            check(ag.ok && ag.stdout_text == "3 3\n5 5\n3 5\n1 0 0 0\n0 2 3 4\n",
+                  "v4.2.1 (16b): to_dtype, tensor_to_device, tensor_scatter (last-write-wins) autograd & tensor_param detach");
+        }
+
+        {
+            // 16c: Exact i64/u64 tensor precision, scalar promotion, overflow, div-by-zero, negative u64
+            check_parity(
+                "let a = tensor_from([9007199254740993], \"i64\")\n"
+                "print(a + 1 == tensor_from([9007199254740994], \"i64\"))\n"
+                "print(1 + a == tensor_from([9007199254740994], \"i64\"))\n"
+                "print(a - 1 == tensor_from([9007199254740992], \"i64\"))\n"
+                "print(a == tensor_from([9007199254740992], \"i64\"))\n"
+                "print(to_dtype(a, \"i64\") == a)\n"
+                "let big = tensor_from([9223372036854775807], \"i64\")\n"
+                "try { let _ = big + 1; print(\"no\") } catch e { print(\"ovf\") }\n"
+                "try { let _ = a / 0; print(\"no\") } catch e { print(\"div0\") }\n"
+                "try { let _ = tensor_from([-1], \"u64\"); print(\"no\") } catch e { print(\"negu\") }\n"
+                "let u = tensor_from([1], \"u64\")\n"
+                "try { let _ = u - 2; print(\"no\") } catch e { print(\"uovf\") }\n",
+                "true\ntrue\ntrue\nfalse\ntrue\novf\ndiv0\nnegu\nuovf\n",
+                "v4.2.1 (16c): exact i64/u64 tensors, integer scalar promotion, and checked arithmetic");
+        }
+
+        {
+            // 16d: Subnormal f64 and strict numeric parsing (to_int/to_float/literals)
+            check_parity(
+                "print(5e-324 > 0.0)\n"
+                "print(to_float(\"5e-324\") > 0.0)\n"
+                "try { let _ = to_int(\"12abc\"); print(\"no\") } catch e { print(\"ok1\") }\n"
+                "try { let _ = to_int(\"99999999999999999999999\"); print(\"no\") } catch e { print(\"ok2\") }\n"
+                "try { let _ = to_float(\"1.5abc\"); print(\"no\") } catch e { print(\"ok3\") }\n"
+                "try { let _ = to_float(\"1e400\"); print(\"no\") } catch e { print(\"ok4\") }\n"
+                "try { let _ = to_float(\"0x1p4\"); print(\"no\") } catch e { print(\"ok5\") }\n"
+                "try { let _ = to_float(\"NaN\"); print(\"no\") } catch e { print(\"ok6\") }\n",
+                "true\ntrue\nok1\nok2\nok3\nok4\nok5\nok6\n",
+                "v4.2.1 (16d): subnormal f64 preserved and strict to_int/to_float validation");
+            check(!run_rex_v4("let x = 1e400\n", false).ok,
+                  "v4.2.1 (16d): overflowing float literal rejected");
+        }
+
+        {
+            // 16e: Deeply nested containers (to_str, ==, teardown) stay O(1) stack & cycle-safe
+            auto dn = run_rex_v4(
+                "var a: any = [1]\n"
+                "var b: any = [1]\n"
+                "var i = 0\n"
+                "while i < 40000 { a = [a]; b = [b]; i = i + 1 }\n"
+                "print(a == b, len(to_str(a)))\n"
+                "var c: any = []\n"
+                "push(c, c)\n"
+                "print(to_str(c), c == c)\n",
+                false);
+            check(dn.ok && dn.stdout_text == "true 80003\n[[<cycle>]] true\n",
+                  "v4.2.1 (16e): deeply nested arrays (40k) & cycles work without stack overflow");
+        }
+
+        {
+            // 16f: JSON strictness (leading zeros, unescaped control chars) & lexer surrogate pairs
+            check_parity(
+                "print(json_parse(\"5e-324\") > 0.0)\n"
+                "print(json_parse(\"0\"))\n"
+                "try { let _ = json_parse(\"01\"); print(\"no\") } catch e { print(\"lz\") }\n"
+                "try { let _ = json_parse(\"-01\"); print(\"no\") } catch e { print(\"nlz\") }\n"
+                "try { let _ = json_parse(\"\\\"a\\nb\\\"\"); print(\"no\") } catch e { print(\"ctl\") }\n"
+                "let emoji = \"\\uD83D\\uDE00\"\n"
+                "print(emoji == \"\xF0\x9F\x98\x80\")\n",
+                "true\n0\nlz\nnlz\nctl\ntrue\n",
+                "v4.2.1 (16f): strict JSON numbers/control chars and UTF-16 surrogate pairs in lexer");
+        }
+
+        {
+            // 16g: CSV UTF-8 BOM stripping (header & no-header) and argument type validation
+            fs::path tmp_dir = fs::temp_directory_path() / "rex_v4_bom_test";
+            fs::create_directories(tmp_dir);
+            fs::path csv_h = tmp_dir / "h.csv";
+            fs::path csv_nh = tmp_dir / "nh.csv";
+            {
+                std::ofstream f(csv_h, std::ios::binary);
+                f << "\xEF\xBB\xBF" "a,b\n1.0,5e-324\n";
+            }
+            {
+                std::ofstream f(csv_nh, std::ios::binary);
+                f << "\xEF\xBB\xBF" "1.5,2.5\n";
+            }
+            auto cr = run_rex_v4(
+                "let d1 = dataset_load_csv(" + rex_path_literal(csv_h.string()) + ", true)\n"
+                "print(to_str(dataset_columns(d1)))\n"
+                "let d2 = dataset_load_csv(" + rex_path_literal(csv_nh.string()) + ", false)\n"
+                "print(len(d2))\n"
+                "try { let _ = dataset_load_csv(" + rex_path_literal(csv_h.string()) + ", \"yes\"); print(\"no\") } catch e { print(\"h_ok\") }\n"
+                "try { let _ = dataset_load_csv(" + rex_path_literal(csv_h.string()) + ", true, \"0\"); print(\"no\") } catch e { print(\"l_ok\") }\n",
+                false);
+            fs::remove_all(tmp_dir);
+            check(cr.ok && cr.stdout_text == "[a]\n1\nh_ok\nl_ok\n",
+                  "v4.2.1 (16g): CSV BOM stripping and strict has_header/label_col validation");
+        }
+
+        {
+            // 16h: Missing struct fields (E2017), pow domain errors, mutex ownership/self-deadlock, atomic_create
+            auto ms = run_rex_v4("struct Pt { x: i64, y: i64 }\nlet p = Pt { x: 1 }\n", false);
+            check(!ms.ok && ms.diags_text.find("E2017") != std::string::npos &&
+                      ms.diags_text.find("y") != std::string::npos,
+                  "v4.2.1 (16h): sema rejects missing struct literal fields with E2017");
+
+            auto mc = run_rex_v4(
+                "try { let _ = pow(-2.0, 0.5); print(\"no\") } catch e { print(\"p1\") }\n"
+                "try { let _ = pow(0.0, -1.0); print(\"no\") } catch e { print(\"p2\") }\n"
+                "let m = mutex_create()\n"
+                "try { mutex_unlock(m); print(\"no\") } catch e { print(\"u1\") }\n"
+                "mutex_lock(m)\n"
+                "try { mutex_lock(m); print(\"no\") } catch e { print(\"u2\") }\n"
+                "mutex_unlock(m)\n"
+                "try { let _ = atomic_create(\"bad\"); print(\"no\") } catch e { print(\"at\") }\n",
+                false);
+            int64_t mh = rex::mutex_create();
+            rex::mutex_lock(mh);
+            bool cross_unlock_rejected = false;
+            std::thread other([mh, &cross_unlock_rejected]() {
+                try {
+                    rex::mutex_unlock(mh);
+                } catch (const std::exception&) {
+                    cross_unlock_rejected = true;
+                }
+            });
+            other.join();
+            rex::mutex_unlock(mh);
+            check(mc.ok && mc.stdout_text == "p1\np2\nu1\nu2\nat\n" && cross_unlock_rejected,
+                  "v4.2.1 (16h): pow domain errors, mutex ownership/self-deadlock checks, atomic_create int check");
+        }
+
+        {
+            // 16i: Package manager quoted manifest keys & path-traversal rejection in remove
+            fs::path tmp_dir = fs::temp_directory_path() / "rex_v4_pkg_test";
+            fs::remove_all(tmp_dir);
+            fs::create_directories(tmp_dir);
+            fs::path manifest = tmp_dir / "rex.toml";
+            {
+                std::ofstream f(manifest);
+                f << "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\n\"my-pkg\" = \"1.0.0\"\n";
+            }
+            rex::PackageManager pm(tmp_dir.string());
+            bool bad_rejected = false;
+            try {
+                (void)pm.cmd_remove("../evil");
+            } catch (const std::exception&) {
+                bad_rejected = true;
+            }
+            int r_ok = pm.cmd_remove("my-pkg");
+            std::ifstream mf(manifest);
+            std::string after((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+            fs::remove_all(tmp_dir);
+            check(bad_rejected && r_ok == 0 && after.find("my-pkg") == std::string::npos,
+                  "v4.2.1 (16i): pkg remove rejects traversal names and handles quoted manifest keys");
+        }
+
+        {
+            // 16j: HTTP hardening (X-Api-Key/X-Auth-Token redirect strip, Location OWS, trailing
+            // header OWS, Content-Length truncation, 1xx interim skip, lowercase method, host?query#frag,
+            // protocol-relative redirect, and non-http/https redirect rejection).
+            int p1 = 0, p2 = 0;
+            int s1 = rex::platform::tcp_listen_loopback(&p1, 8);
+            int s2 = rex::platform::tcp_listen_loopback(&p2, 8);
+            std::vector<std::string> reqs_b;
+            std::atomic<bool> stop_http{false};
+            if (s1 >= 0 && s2 >= 0) {
+                std::thread t2([s2, &reqs_b, &stop_http]() {
+                    while (!stop_http.load()) {
+                        int c = rex::platform::tcp_accept(s2, 100);
+                        if (c < 0) continue;
+                        rex::platform::set_socket_timeouts(c, 5000);
+                        std::string data;
+                        char buf[4096];
+                        while (data.find("\r\n\r\n") == std::string::npos) {
+                            int64_t n = rex::platform::socket_recv(c, buf, sizeof(buf));
+                            if (n <= 0) break;
+                            data.append(buf, static_cast<size_t>(n));
+                        }
+                        reqs_b.push_back(data);
+                        const std::string resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: val \t \r\n\r\nokEXTRA";
+                        rex::platform::socket_send(c, resp.data(), resp.size());
+                        rex::platform::close_socket(c);
+                    }
+                    rex::platform::close_socket(s2);
+                });
+                std::thread t1([s1, p2, &stop_http]() {
+                    while (!stop_http.load()) {
+                        int c = rex::platform::tcp_accept(s1, 100);
+                        if (c < 0) continue;
+                        rex::platform::set_socket_timeouts(c, 5000);
+                        std::string data;
+                        char buf[4096];
+                        while (data.find("\r\n\r\n") == std::string::npos) {
+                            int64_t n = rex::platform::socket_recv(c, buf, sizeof(buf));
+                            if (n <= 0) break;
+                            data.append(buf, static_cast<size_t>(n));
+                        }
+                        std::string resp;
+                        if (data.rfind("GET /redir ", 0) == 0) {
+                            resp = "HTTP/1.1 302 Found\r\nLocation:  http://127.0.0.1:" +
+                                   std::to_string(p2) + "/dest  \r\nContent-Length: 0\r\n\r\n";
+                        } else if (data.rfind("GET /proto ", 0) == 0) {
+                            resp = "HTTP/1.1 302 Found\r\nLocation: //127.0.0.1:" +
+                                   std::to_string(p2) + "/p\r\nContent-Length: 0\r\n\r\n";
+                        } else if (data.rfind("GET /evil ", 0) == 0) {
+                            resp = "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\n\r\n";
+                        } else if (data.rfind("GET /1xx ", 0) == 0) {
+                            resp = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n"
+                                   "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+                        } else if (data.rfind("HEAD /h ", 0) == 0) {
+                            resp = "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n";
+                        } else if (data.rfind("POST /p302 ", 0) == 0) {
+                            resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" +
+                                   std::to_string(p2) + "/after\r\nContent-Length: 0\r\n\r\n";
+                        } else if (data.rfind("GET /?k=1 ", 0) == 0) {
+                            resp = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nqok";
+                        } else {
+                            resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                        }
+                        rex::platform::socket_send(c, resp.data(), resp.size());
+                        rex::platform::close_socket(c);
+                    }
+                    rex::platform::close_socket(s1);
+                });
+
+                const std::string base = "127.0.0.1:" + std::to_string(p1);
+                auto hr = run_rex_v4(
+                    "let r1 = http_request({\"method\": \"get\", \"url\": \"http://u:p@" + base +
+                    "/redir#frag\", \"headers\": {\"Authorization\": \"s1\", \"X-Api-Key\": \"s2\", "
+                    "\"X-Auth-Token\": \"s3\", \"X-Safe\": \"keep\"}})\n"
+                    "print(r1[\"status\"], r1[\"body\"], r1[\"headers\"][\"x-pad\"])\n"
+                    "let r2 = http_get(\"http://" + base + "/proto\")\n"
+                    "print(r2[\"status\"], r2[\"body\"])\n"
+                    "try { let _ = http_get(\"http://" + base + "/evil\"); print(\"no\") } catch e { print(\"evil_ok\") }\n"
+                    "let r3 = http_get(\"http://" + base + "/1xx\")\n"
+                    "print(r3[\"status\"], r3[\"body\"])\n"
+                    "let r4 = http_request({\"method\": \"head\", \"url\": \"http://" + base + "/h\"})\n"
+                    "print(r4[\"status\"], len(r4[\"body\"]))\n"
+                    "let r5 = http_request({\"method\": \"post\", \"url\": \"http://" + base + "/p302\", \"body\": \"x\"})\n"
+                    "print(r5[\"status\"])\n"
+                    "let r6 = http_get(\"http://" + base + "?k=1#frag\")\n"
+                    "print(r6[\"status\"], r6[\"body\"])\n",
+                    false);
+                stop_http.store(true);
+                t1.join();
+                t2.join();
+                bool hdr_ok = reqs_b.size() == 3 &&
+                              reqs_b[0].find("s1") == std::string::npos &&
+                              reqs_b[0].find("s2") == std::string::npos &&
+                              reqs_b[0].find("s3") == std::string::npos &&
+                              reqs_b[0].find("X-Safe: keep") != std::string::npos &&
+                              reqs_b[2].rfind("GET /after ", 0) == 0;
+                check(hr.ok &&
+                          hr.stdout_text == "200 ok val\n200 ok\nevil_ok\n200 hello\n200 0\n200\n200 qok\n" &&
+                          hdr_ok,
+                      "v4.2.1 (16j): HTTP redirect sensitive-header stripping, 1xx skip, OWS/CL, method/URL edge cases");
+            }
+        }
+
+        {
+            // 16k: CLI rex fmt rejects invalid syntax without modifying the file, and uncaught throw exits 1
+            fs::path rex_cli = cli_path();
+            if (!rex_cli.empty()) {
+                fs::path tmp_dir = fs::temp_directory_path() / "rex_v4_cli_16k";
+                fs::remove_all(tmp_dir);
+                fs::create_directories(tmp_dir);
+                fs::path bad_f = tmp_dir / "bad.rex";
+                const std::string bad_src = "let x = (\n";
+                { std::ofstream f(bad_f); f << bad_src; }
+                auto rf = rex::platform::run_process({rex_cli.string(), "fmt", bad_f.string()});
+                std::ifstream rf_in(bad_f);
+                std::string after((std::istreambuf_iterator<char>(rf_in)), std::istreambuf_iterator<char>());
+                fs::path thr_f = tmp_dir / "thr.rex";
+                { std::ofstream f(thr_f); f << "throw \"cli-boom\"\n"; }
+                auto rt = rex::platform::run_process({rex_cli.string(), "run", thr_f.string()});
+                fs::path good_f = tmp_dir / "good.rex";
+                { std::ofstream f(good_f); f << "fn ok() {\nlet x = 1\n}\n"; }
+                auto rfg = rex::platform::run_process({rex_cli.string(), "fmt", good_f.string()});
+                std::ifstream rfg_in(good_f);
+                std::string good_after((std::istreambuf_iterator<char>(rfg_in)), std::istreambuf_iterator<char>());
+                fs::remove_all(tmp_dir);
+                check(rf.exited && rf.exit_code == 1 && after == bad_src &&
+                          rfg.exited && rfg.exit_code == 0 && good_after == "fn ok() {\n  let x = 1\n}\n",
+                      "v4.2.1 (16k): rex fmt rejects invalid syntax untouched and formats valid syntax");
+                check(rt.exited && rt.exit_code == 1,
+                      "v4.2.1 (16k): CLI uncaught throw exits cleanly with status 1");
+            }
         }
     }
 }

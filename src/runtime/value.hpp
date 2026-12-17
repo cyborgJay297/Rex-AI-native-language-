@@ -128,4 +128,41 @@ struct Value {
 bool values_equal(const Value& l, const Value& r);
 bool is_result_or_option_map(const MapPtr& mp, std::string* kind_out = nullptr);
 
+// Iterative (O(1) call-stack) destruction for arbitrarily nested runtime containers.
+namespace detail {
+void deferred_delete(void* ptr, void (*destroy)(void*)) noexcept;
+
+template <typename T>
+struct DeferredDeleter {
+    void operator()(T* ptr) const noexcept {
+        if (!ptr) return;
+        deferred_delete(ptr, [](void* raw) noexcept { delete static_cast<T*>(raw); });
+    }
+};
+} // namespace detail
+
+template <typename... Args>
+ArrayPtr make_array(Args&&... args) {
+    return ArrayPtr(new std::vector<Value>(std::forward<Args>(args)...),
+                    detail::DeferredDeleter<std::vector<Value>>{});
+}
+
+template <typename... Args>
+MapPtr make_map(Args&&... args) {
+    return MapPtr(new std::map<std::string, Value>(std::forward<Args>(args)...),
+                  detail::DeferredDeleter<std::map<std::string, Value>>{});
+}
+
+template <typename... Args>
+StructPtr make_struct(Args&&... args) {
+    return StructPtr(new StructInstance(std::forward<Args>(args)...),
+                     detail::DeferredDeleter<StructInstance>{});
+}
+
+template <typename... Args>
+ModuleNamespacePtr make_module(Args&&... args) {
+    return ModuleNamespacePtr(new ModuleNamespace(std::forward<Args>(args)...),
+                              detail::DeferredDeleter<ModuleNamespace>{});
+}
+
 } // namespace rex

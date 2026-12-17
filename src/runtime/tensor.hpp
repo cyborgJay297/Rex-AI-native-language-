@@ -91,6 +91,7 @@ struct Tensor : public std::enable_shared_from_this<Tensor> {
     static TensorPtr zeros(const std::vector<int64_t>& shape, DType dt = DType::F64, bool req_grad = false);
     static TensorPtr ones(const std::vector<int64_t>& shape, DType dt = DType::F64, bool req_grad = false);
     static TensorPtr full(const std::vector<int64_t>& shape, double val, DType dt = DType::F64, bool req_grad = false);
+    static TensorPtr full_i64(const std::vector<int64_t>& shape, int64_t val, DType dt = DType::I64);
     static TensorPtr from_flat(const std::vector<int64_t>& shape, const std::vector<double>& data, DType dt = DType::F64, bool req_grad = false);
     static TensorPtr arange(double start, double end, double step = 1.0, DType dt = DType::F64);
     static TensorPtr rand_uniform(const std::vector<int64_t>& shape, DType dt = DType::F64, bool req_grad = false);

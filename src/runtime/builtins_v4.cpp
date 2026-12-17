@@ -24,7 +24,7 @@ void register_v4_builtins(std::shared_ptr<Environment> globals) {
     // --- Phase C: Universal CPU & ThreadPool ---
     def("cpu_info", [](const std::vector<Value>&) -> Value {
         const auto& c = detect_cpu_info();
-        auto mp = std::make_shared<std::map<std::string, Value>>();
+        auto mp = make_map();
         (*mp)["arch"] = Value(c.arch);
         (*mp)["vendor"] = Value(c.vendor);
         (*mp)["model"] = Value(c.model_name);
@@ -67,9 +67,9 @@ void register_v4_builtins(std::shared_ptr<Environment> globals) {
 
     // --- Phase D: GPU Capability Matrix ---
     def("gpu_capability_matrix", [](const std::vector<Value>&) -> Value {
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = make_array();
         for (const auto& cap : GpuRuntime::instance().capability_matrix()) {
-            auto mp = std::make_shared<std::map<std::string, Value>>();
+            auto mp = make_map();
             (*mp)["backend"] = Value(cap.backend_str);
             (*mp)["vendor"] = Value(cap.vendor);
             (*mp)["device"] = Value(cap.device_name);
@@ -308,30 +308,35 @@ void register_v4_builtins(std::shared_ptr<Environment> globals) {
     });
     def("mutex_create", [](const std::vector<Value>&) -> Value { return Value(mutex_create()); });
     def("mutex_lock", [](const std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || !args[0].is_int()) throw RuntimeError("mutex_lock(m)");
+        if (args.size() != 1 || !args[0].is_int()) throw RuntimeError("mutex_lock() expects (handle: i64)");
         mutex_lock(std::get<int64_t>(args[0].data));
         return Value(true);
     });
     def("mutex_unlock", [](const std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || !args[0].is_int()) throw RuntimeError("mutex_unlock(m)");
+        if (args.size() != 1 || !args[0].is_int()) throw RuntimeError("mutex_unlock() expects (handle: i64)");
         mutex_unlock(std::get<int64_t>(args[0].data));
         return Value(true);
     });
     def("atomic_create", [](const std::vector<Value>& args) -> Value {
-        int64_t init = (args.size() == 1 && args[0].is_int()) ? std::get<int64_t>(args[0].data) : 0;
+        if (args.size() > 1 || (args.size() == 1 && !args[0].is_int())) {
+            throw RuntimeError("atomic_create() expects optional (initial: i64)");
+        }
+        int64_t init = (args.size() == 1) ? std::get<int64_t>(args[0].data) : 0;
         return Value(atomic_create(init));
     });
     def("atomic_load", [](const std::vector<Value>& args) -> Value {
-        if (args.size() != 1 || !args[0].is_int()) throw RuntimeError("atomic_load(a)");
+        if (args.size() != 1 || !args[0].is_int()) throw RuntimeError("atomic_load() expects (handle: i64)");
         return Value(atomic_load(std::get<int64_t>(args[0].data)));
     });
     def("atomic_add", [](const std::vector<Value>& args) -> Value {
-        if (args.size() != 2 || !args[0].is_int() || !args[1].is_int()) throw RuntimeError("atomic_add(a, delta)");
+        if (args.size() != 2 || !args[0].is_int() || !args[1].is_int()) {
+            throw RuntimeError("atomic_add() expects (handle: i64, delta: i64)");
+        }
         return Value(atomic_add(std::get<int64_t>(args[0].data), std::get<int64_t>(args[1].data)));
     });
     def("atomic_cas", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 3 || !args[0].is_int() || !args[1].is_int() || !args[2].is_int()) {
-            throw RuntimeError("atomic_cas(a, expected, desired)");
+            throw RuntimeError("atomic_cas() expects (handle: i64, expected: i64, desired: i64)");
         }
         return Value(atomic_cas(std::get<int64_t>(args[0].data), std::get<int64_t>(args[1].data), std::get<int64_t>(args[2].data)));
     });
@@ -344,27 +349,27 @@ void register_v4_builtins(std::shared_ptr<Environment> globals) {
     // --- Phase A: Result & Option constructors/helpers ---
     def("ok", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError("ok(val)");
-        auto mp = std::make_shared<std::map<std::string, Value>>();
+        auto mp = make_map();
         (*mp)["_kind"] = Value(std::string("Ok"));
         (*mp)["value"] = args[0];
         return Value(mp);
     });
     def("err", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError("err(msg)");
-        auto mp = std::make_shared<std::map<std::string, Value>>();
+        auto mp = make_map();
         (*mp)["_kind"] = Value(std::string("Err"));
         (*mp)["value"] = args[0];
         return Value(mp);
     });
     def("some", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError("some(val)");
-        auto mp = std::make_shared<std::map<std::string, Value>>();
+        auto mp = make_map();
         (*mp)["_kind"] = Value(std::string("Some"));
         (*mp)["value"] = args[0];
         return Value(mp);
     });
     def("none", [](const std::vector<Value>&) -> Value {
-        auto mp = std::make_shared<std::map<std::string, Value>>();
+        auto mp = make_map();
         (*mp)["_kind"] = Value(std::string("None"));
         (*mp)["value"] = Value{};
         return Value(mp);

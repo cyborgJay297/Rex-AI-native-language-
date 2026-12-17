@@ -292,25 +292,53 @@ TensorPtr tensor_gather(const TensorPtr& x_in, int64_t dim, const TensorPtr& ind
 }
 
 TensorPtr tensor_scatter(const TensorPtr& x_in, int64_t dim, const TensorPtr& index_in, const TensorPtr& src_in) {
-    auto out = x_in->clone();
+    auto x = x_in->contiguous();
     auto idx = index_in->contiguous();
     auto src = src_in->contiguous();
-    if (out->ndim() != 2 || idx->ndim() != 2 || src->shape != idx->shape || (dim != 0 && dim != 1)) {
+    if (x->ndim() != 2 || idx->ndim() != 2 || src->shape != idx->shape || (dim != 0 && dim != 1)) {
         throw std::runtime_error("tensor_scatter requires 2D tensors with matching index/src shapes and dim 0 or 1");
     }
+    auto out = x->detach();
+    const bool req_grad = (x->requires_grad || src->requires_grad) && dtype_is_float(x->dtype);
+    out->requires_grad = req_grad;
+    const int64_t out_cols = out->shape[1];
+    std::vector<int64_t> owner;
+    if (req_grad && rex_grad_enabled()) owner.assign(out->numel(), -1);
     int64_t R = idx->shape[0], C = idx->shape[1];
     for (int64_t r = 0; r < R; ++r) {
         for (int64_t c = 0; c < C; ++c) {
             int64_t k = static_cast<int64_t>(idx->at({r, c}));
             double v = src->at({r, c});
+            int64_t orow = r, ocol = c;
             if (dim == 0) {
                 if (k < 0 || k >= out->shape[0]) throw std::runtime_error("tensor_scatter index out of bounds");
-                out->set({k, c}, v);
+                orow = k;
             } else {
                 if (k < 0 || k >= out->shape[1]) throw std::runtime_error("tensor_scatter index out of bounds");
-                out->set({r, k}, v);
+                ocol = k;
             }
+            const size_t pos = static_cast<size_t>(orow * out_cols + ocol);
+            out->storage->set(pos, v);
+            if (!owner.empty()) owner[pos] = r * C + c;
         }
+    }
+    if (req_grad && rex_grad_enabled()) {
+        auto node = std::make_shared<GradNode>();
+        node->inputs = {x, src};
+        node->backward_fn = [x, src, owner = std::move(owner)](const TensorPtr& g_in) {
+            auto g = g_in->contiguous();
+            if (x->requires_grad) x->ensure_grad();
+            if (src->requires_grad) src->ensure_grad();
+            for (size_t pos = 0; pos < owner.size(); ++pos) {
+                double gv = g->get_flat(pos);
+                if (owner[pos] < 0) {
+                    if (x->requires_grad) x->grad_add_flat(pos, gv);
+                } else {
+                    if (src->requires_grad) src->grad_add_flat(static_cast<size_t>(owner[pos]), gv);
+                }
+            }
+        };
+        out->grad_node = std::move(node);
     }
     return out;
 }

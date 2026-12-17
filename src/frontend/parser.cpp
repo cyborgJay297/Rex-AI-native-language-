@@ -1,4 +1,5 @@
 #include "frontend/parser.hpp"
+#include "runtime/int_math.hpp"
 
 #include <stdexcept>
 
@@ -768,10 +769,11 @@ ExprPtr Parser::parse_primary() {
     if (match(TokenKind::FloatLit)) {
         auto node = std::make_unique<FloatLitExpr>();
         node->span = previous().span;
-        try {
-            node->value = std::stod(previous().lexeme);
-        } catch (const std::exception&) {
+        double parsed = 0.0;
+        if (parse_decimal_f64(previous().lexeme, parsed) != ParseNumStatus::Ok) {
             diags_.error("E1016", "Floating-point literal is out of range for f64", node->span);
+        } else {
+            node->value = parsed;
         }
         return node;
     }

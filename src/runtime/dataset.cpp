@@ -1,4 +1,5 @@
 #include "runtime/dataset.hpp"
+#include "runtime/int_math.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -36,20 +37,18 @@ std::vector<std::string> parse_csv_line(const std::string& line) {
 }
 
 double parse_csv_number(const std::string& s, const std::string& path, size_t line_no) {
-    if (s.empty()) {
+    if (trim_ascii_ws(s).empty()) {
         throw std::runtime_error("Empty numeric cell in CSV '" + path + "' at line " + std::to_string(line_no));
     }
-    try {
-        size_t idx = 0;
-        double val = std::stod(s, &idx);
-        while (idx < s.size() && std::isspace(static_cast<unsigned char>(s[idx]))) ++idx;
-        if (idx != s.size()) {
-            throw std::runtime_error("Non-numeric cell '" + s + "' in CSV '" + path + "' at line " + std::to_string(line_no));
-        }
-        return val;
-    } catch (const std::exception&) {
-        throw std::runtime_error("Invalid numeric value '" + s + "' in CSV '" + path + "' at line " + std::to_string(line_no));
+    double val = 0.0;
+    const ParseNumStatus st = parse_decimal_f64(s, val);
+    if (st == ParseNumStatus::OutOfRange) {
+        throw std::runtime_error("Numeric cell '" + s + "' out of range in CSV '" + path + "' at line " + std::to_string(line_no));
     }
+    if (st != ParseNumStatus::Ok) {
+        throw std::runtime_error("Non-numeric cell '" + s + "' in CSV '" + path + "' at line " + std::to_string(line_no));
+    }
+    return val;
 }
 } // namespace
 
@@ -88,8 +87,18 @@ DatasetPtr DatasetValue::load_csv(const std::string& path, bool has_header, int6
     std::vector<std::string> headers;
     size_t total_cols = 0;
 
+    auto strip_utf8_bom = [](std::string& s) {
+        if (s.size() >= 3 &&
+            static_cast<unsigned char>(s[0]) == 0xEF &&
+            static_cast<unsigned char>(s[1]) == 0xBB &&
+            static_cast<unsigned char>(s[2]) == 0xBF) {
+            s.erase(0, 3);
+        }
+    };
+
     while (std::getline(in, line)) {
         ++line_no;
+        if (line_no == 1) strip_utf8_bom(line);
         if (line.empty() || line == "\r") continue;
         auto fields = parse_csv_line(line);
         total_cols = fields.size();
@@ -119,6 +128,7 @@ DatasetPtr DatasetValue::load_csv(const std::string& path, bool has_header, int6
 
     while (std::getline(in, line)) {
         ++line_no;
+        if (line_no == 1) strip_utf8_bom(line);
         if (line.empty() || line == "\r") continue;
         auto fields = parse_csv_line(line);
         if (fields.size() != total_cols) {

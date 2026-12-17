@@ -18,14 +18,22 @@ namespace {
 
 template <typename TensorOp>
 Value vm_tensor_binary(const Value& a, const Value& b, TensorOp op, const char* op_name) {
-    TensorPtr lt = a.is_tensor() ? std::get<TensorPtr>(a.data)
-                 : (a.is_number() ? Tensor::full({}, a.as_double(), DType::F64, false) : nullptr);
-    TensorPtr rt = b.is_tensor() ? std::get<TensorPtr>(b.data)
-                 : (b.is_number() ? Tensor::full({}, b.as_double(), DType::F64, false) : nullptr);
-    if (!lt || !rt) {
-        throw RuntimeError(std::string("VM: invalid operands for '") + op_name + "'");
-    }
+    auto scalar_for = [](const Value& v, DType peer_dt) -> TensorPtr {
+        if (!v.is_number()) return nullptr;
+        if (v.is_int() && !dtype_is_float(peer_dt)) {
+            DType target = (peer_dt == DType::Bool) ? DType::I64 : peer_dt;
+            return Tensor::full_i64({}, std::get<int64_t>(v.data), target);
+        }
+        return Tensor::full({}, v.as_double(), DType::F64, false);
+    };
     try {
+        TensorPtr lt = a.is_tensor() ? std::get<TensorPtr>(a.data)
+                     : scalar_for(a, std::get<TensorPtr>(b.data)->dtype);
+        TensorPtr rt = b.is_tensor() ? std::get<TensorPtr>(b.data)
+                     : scalar_for(b, std::get<TensorPtr>(a.data)->dtype);
+        if (!lt || !rt) {
+            throw RuntimeError(std::string("VM: invalid operands for '") + op_name + "'");
+        }
         return Value(op(lt, rt));
     } catch (const RuntimeError&) {
         throw;
@@ -557,7 +565,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
             case OpCode::MAKE_ARRAY: {
                 uint32_t cnt = ins.a;
                 if (stack.size() < cnt) throw RuntimeError("VM stack underflow on MAKE_ARRAY");
-                auto arr = std::make_shared<std::vector<Value>>(cnt);
+                auto arr = make_array(cnt);
                 for (uint32_t i = cnt; i > 0; --i) (*arr)[i - 1] = pop();
                 stack.emplace_back(arr);
                 ++ip;
@@ -566,7 +574,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
             case OpCode::MAKE_MAP: {
                 uint32_t cnt = ins.a;
                 if (static_cast<size_t>(cnt) > stack.size() / 2) throw RuntimeError("VM stack underflow on MAKE_MAP");
-                auto mp = std::make_shared<std::map<std::string, Value>>();
+                auto mp = make_map();
                 std::vector<std::pair<std::string, Value>> pairs(cnt);
                 for (uint32_t i = cnt; i > 0; --i) {
                     Value v = pop();
@@ -771,7 +779,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                 if (static_cast<size_t>(cnt) > stack.size() / 2) {
                     throw RuntimeError("VM stack underflow on MAKE_STRUCT");
                 }
-                auto st = std::make_shared<StructInstance>();
+                auto st = make_struct();
                 st->type_name = prog.names[ins.a];
                 std::vector<std::pair<std::string, Value>> pairs(cnt);
                 for (uint32_t i = cnt; i > 0; --i) {
@@ -789,7 +797,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                 if (stack.size() < cnt) {
                     throw RuntimeError("VM stack underflow on MAKE_ENUM");
                 }
-                auto ns = std::make_shared<ModuleNamespace>();
+                auto ns = make_module();
                 ns->name = prog.names[ins.a];
                 std::vector<std::string> variants(cnt);
                 for (uint32_t i = cnt; i > 0; --i) {
@@ -807,7 +815,7 @@ Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, st
                 if (static_cast<size_t>(cnt) > stack.size() / 2) {
                     throw RuntimeError("VM stack underflow on MAKE_MODULE");
                 }
-                auto ns = std::make_shared<ModuleNamespace>();
+                auto ns = make_module();
                 ns->name = prog.names[ins.a];
                 std::vector<std::pair<std::string, Value>> pairs(cnt);
                 for (uint32_t i = cnt; i > 0; --i) {

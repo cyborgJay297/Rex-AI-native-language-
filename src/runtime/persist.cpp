@@ -1,4 +1,5 @@
 #include "runtime/persist.hpp"
+#include "runtime/int_math.hpp"
 #include "version.hpp"
 
 #include <cstring>
@@ -264,9 +265,25 @@ int64_t load_checkpoint(const ModelPtr& model, const OptimizerPtr& opt, const st
             if (eq == std::string::npos) continue;
             std::string k = line.substr(0, eq);
             std::string v = line.substr(eq + 1);
-            if (k == "epoch") epoch = std::stoll(v);
-            else if (k == "lr" && opt) opt->lr = std::stod(v);
-            else if (k == "step" && opt) opt->t = std::stoll(v);
+            if (k == "epoch") {
+                int64_t parsed = 0;
+                if (parse_decimal_i64(v, parsed) != ParseNumStatus::Ok) {
+                    throw std::runtime_error("Invalid checkpoint epoch value: '" + v + "'");
+                }
+                epoch = parsed;
+            } else if (k == "lr" && opt) {
+                double parsed = 0.0;
+                if (parse_decimal_f64(v, parsed) != ParseNumStatus::Ok) {
+                    throw std::runtime_error("Invalid checkpoint lr value: '" + v + "'");
+                }
+                opt->lr = parsed;
+            } else if (k == "step" && opt) {
+                int64_t parsed = 0;
+                if (parse_decimal_i64(v, parsed) != ParseNumStatus::Ok) {
+                    throw std::runtime_error("Invalid checkpoint step value: '" + v + "'");
+                }
+                opt->t = parsed;
+            }
         }
     }
     return epoch;
