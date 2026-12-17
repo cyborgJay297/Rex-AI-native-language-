@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef REX_VERSION_STRING
-#define REX_VERSION_STRING "4.1.1"
+#define REX_VERSION_STRING "4.2.0"
 #endif
 
 namespace rex {

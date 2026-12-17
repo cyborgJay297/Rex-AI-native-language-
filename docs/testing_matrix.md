@@ -1,6 +1,6 @@
 # REX Testing, Fuzzing & Hardware Matrix
 
-## Current Baseline (`v4.1.1` + Phase 1 on `Unreleased`)
+## Current Baseline (`v4.2.0`)
 
 - **Automated Test Suite (`rex_tests`):** 238 checks (`tests/test_main.cpp`,
   `tests/test_v2.cpp`, `tests/test_v4.cpp`) covering frontend, interpreter,

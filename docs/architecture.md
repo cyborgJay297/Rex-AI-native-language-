@@ -1,4 +1,4 @@
-# REX v4.1.1 Architecture Overview
+# REX v4.2.0 Architecture Overview
 
 REX is a self-contained C++20 language and ML scripting toolchain. Every
 execution mode shares a single frontend (`Lexer` → `Parser` → `ModuleLoader` →

@@ -53,7 +53,7 @@ enum class OpCode : uint8_t {
     PUSH_SCOPE,     // push child lexical Environment
     POP_SCOPE,      // pop child lexical Environment
     HALT,
-    // REX-v4.1.2 (bytecode v3): appended after HALT so existing v1/v2 opcode IDs stay unchanged.
+    // REX-v4.2.0 (bytecode v3): appended after HALT so existing v1/v2 opcode IDs stay unchanged.
     MEMBER_SET,     // u32 name_idx (pops val, target -> pushes val)
     MAKE_STRUCT,    // u32 type_name_idx, u32 field_count (pops key/val pairs)
     MAKE_ENUM,      // u32 enum_name_idx, u32 variant_count (pops variant names)

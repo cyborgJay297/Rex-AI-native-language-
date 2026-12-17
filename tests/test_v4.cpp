@@ -1374,7 +1374,7 @@ void run_v4_tests(int& passed, int& failed) {
               "v4.1.1 #16: exact recursion depth boundary matches between interpreter and VM");
 
         // #20: unified version constant
-        check(std::string(rex::kRexVersion) == "4.1.1", "v4.1.1 #20: unified kRexVersion");
+        check(std::string(rex::kRexVersion) == "4.2.0", "v4.1.1 #20: unified kRexVersion");
 
         // #21 & #23: tensor dtype annotations + bool tensor_from
         auto dt_r = run_rex_v4(
@@ -1500,7 +1500,7 @@ void run_v4_tests(int& passed, int& failed) {
                 imp_ran_ok = rr.exited && !rr.signalled && rr.exit_code == 0;
             }
             check(imp_ran_ok,
-                  "v4.1.2: rex build compiles and runs aliased module imports natively");
+                  "v4.2.0: rex build compiles and runs aliased module imports natively");
 
             // #16: --max-depth honored by rex vm before and after path
             fs::path rec_src = tmp / "rec100.rex";

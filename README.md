@@ -1,6 +1,6 @@
 # REX Programming Language
 
-[![Version](https://img.shields.io/badge/version-v4.1.1-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.2.0-blue.svg)](CHANGELOG.md)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 [![CI](https://github.com/cyborgJay297/Rex-AI-native-language-/actions/workflows/ci.yml/badge.svg)](https://github.com/cyborgJay297/Rex-AI-native-language-/actions/workflows/ci.yml)

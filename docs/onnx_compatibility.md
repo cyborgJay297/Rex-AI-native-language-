@@ -1,9 +1,9 @@
-# REX v4.1.1 ONNX Compatibility Matrix
+# REX v4.2.0 ONNX Compatibility Matrix
 
-REX v4.1.1 includes a native binary Protobuf ONNX encoder and decoder (`src/runtime/ffi_onnx.cpp`) with no `libprotobuf` or Python dependency.
+REX v4.2.0 includes a native binary Protobuf ONNX encoder and decoder (`src/runtime/ffi_onnx.cpp`) with no `libprotobuf` or Python dependency.
 
 ## Supported Scope
-- **Format:** Standard binary Protobuf (`ModelProto`, `GraphProto`, `NodeProto`, `TensorProto`, `ValueInfoProto`, `AttributeProto`). Exports target `ir_version = 8`, `opset_import = 17` (`ai.onnx`), `producer_name = "REX"`, `producer_version = "4.1.1"`.
+- **Format:** Standard binary Protobuf (`ModelProto`, `GraphProto`, `NodeProto`, `TensorProto`, `ValueInfoProto`, `AttributeProto`). Exports target `ir_version = 8`, `opset_import = 17` (`ai.onnx`), `producer_name = "REX"`, `producer_version = "4.2.0"`.
 - **Data type:** `FLOAT` (`f32`, `elem_type = 1`) only. Exported weights are cast/downcast to little-endian `f32` (`TensorProto.raw_data`). Imported weights are loaded as `f32` with `requires_grad = true` (both `raw_data` and `float_data`, packed or unpacked, are accepted; setting both on one initializer is rejected).
 - **Value info & shapes (export):** `input` and `output` `ValueInfoProto` entries carry `FLOAT` and `TensorShapeProto` dimensions (symbolic `dim_param` such as `"batch"`, `"height"`, `"width"`, and static `dim_value` for known feature/channel counts).
 - **Builtins:**
