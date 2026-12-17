@@ -92,6 +92,25 @@ JsonValue value_to_json_impl(const Value& v, std::unordered_set<const void*>& ac
         const auto& values = std::get<MapPtr>(v.data);
         if (!values) throw RuntimeError("json_stringify cannot serialize a null map");
         JsonVisitGuard guard(active, values.get());
+        if (values->size() == 2) {
+            auto kind_it = values->find("_kind");
+            auto val_it = values->find("value");
+            if (kind_it != values->end() && val_it != values->end() && kind_it->second.is_string()) {
+                const auto& kind = std::get<std::string>(kind_it->second.data);
+                if (kind == "None") return JsonValue(nullptr);
+                if (kind == "Some") return value_to_json_impl(val_it->second, active, depth + 1);
+                if (kind == "Ok") {
+                    JsonObject obj;
+                    obj["ok"] = value_to_json_impl(val_it->second, active, depth + 1);
+                    return JsonValue(std::move(obj));
+                }
+                if (kind == "Err") {
+                    JsonObject obj;
+                    obj["err"] = value_to_json_impl(val_it->second, active, depth + 1);
+                    return JsonValue(std::move(obj));
+                }
+            }
+        }
         JsonObject obj;
         for (const auto& [k, val] : *values) {
             obj[k] = value_to_json_impl(val, active, depth + 1);

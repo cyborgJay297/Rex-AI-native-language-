@@ -49,6 +49,9 @@ enum class OpCode : uint8_t {
     // this, so `rex vm` could not run 2 of 12 shipped examples. Operand a = name
     // index; the layer specs are encoded in prog.models and resolved at run time.
     MODEL_DECL,     // u32 name_idx, u32 model_idx
+    MAKE_CLOSURE,   // u32 fn_idx (captures current lexical Environment)
+    PUSH_SCOPE,     // push child lexical Environment
+    POP_SCOPE,      // pop child lexical Environment
     HALT
 };
 
@@ -109,7 +112,9 @@ struct BytecodeProgram {
 bool validate_bytecode(const BytecodeProgram& prog, std::string& out_error);
 
 // Compilation cache (.rexc) binary serialization with FNV-1a checksum
+std::vector<uint8_t> serialize_rexc(const BytecodeProgram& prog);
 void save_rexc(const BytecodeProgram& prog, const std::string& path);
+BytecodeProgram load_rexc_from_memory(const uint8_t* data, size_t len);
 BytecodeProgram load_rexc(const std::string& path);
 std::string disassemble_bytecode(const BytecodeProgram& prog);
 

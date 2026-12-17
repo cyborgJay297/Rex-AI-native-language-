@@ -7,6 +7,7 @@
 #include "frontend/types.hpp"
 #include "runtime/interpreter.hpp"
 #include "runtime/json.hpp"
+#include "version.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -918,6 +919,6 @@ int main() {
     run_v2_tests(tests_passed, tests_failed);
     run_v4_tests(tests_passed, tests_failed);
 
-    std::cout << "REX v4.0.0 tests: " << tests_passed << " passed, " << tests_failed << " failed.\n";
+    std::cout << "REX v" << rex::kRexVersion << " tests: " << tests_passed << " passed, " << tests_failed << " failed.\n";
     return tests_failed == 0 ? 0 : 1;
 }

@@ -136,6 +136,7 @@ if(WIN32)
   target_link_libraries(rex_core PUBLIC ws2_32 shell32 advapi32)
   target_compile_definitions(rex_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 endif()
+target_compile_definitions(rex_core PUBLIC "REX_VERSION_STRING=\"${PROJECT_VERSION}\"")
 
 # -----------------------------------------------------------------------------
 # Optional CUDA backend. When OFF we still compile gpu.cpp, which then reports
@@ -199,6 +200,14 @@ if(UNIX AND OPENSSL_USE_STATIC_LIBS)
   list(JOIN REX_OPENSSL_NATIVE_EXTRA_LINK_ARGS " " REX_OPENSSL_NATIVE_EXTRA_LINK_FLAGS)
   target_compile_definitions(rex PRIVATE
     "REX_OPENSSL_NATIVE_EXTRA_LINK_FLAGS=\"${REX_OPENSSL_NATIVE_EXTRA_LINK_FLAGS}\"")
+endif()
+
+string(REGEX MATCHALL "-fsanitize=[^ ;]+" _rex_san_flags "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}")
+list(REMOVE_DUPLICATES _rex_san_flags)
+if(_rex_san_flags)
+  list(JOIN _rex_san_flags " " REX_NATIVE_SANITIZER_FLAGS)
+  target_compile_definitions(rex PRIVATE
+    "REX_NATIVE_SANITIZER_FLAGS=\"${REX_NATIVE_SANITIZER_FLAGS}\"")
 endif()
 
 if(REX_BUILD_TESTS)

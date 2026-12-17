@@ -358,6 +358,12 @@ std::string base64_encode_bytes(const uint8_t* data, size_t len) {
 } // namespace
 
 int64_t ws_connect(const std::string& url, int timeout_ms, const std::string& ca_file) {
+    for (char c : url) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20 || uc == 0x7F) {
+            throw std::runtime_error("ws_connect: URL contains whitespace or control characters");
+        }
+    }
     bool is_tls = false;
     std::string rest;
     if (url.rfind("ws://", 0) == 0) { is_tls = false; rest = url.substr(5); }

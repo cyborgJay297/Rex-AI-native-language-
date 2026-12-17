@@ -89,11 +89,34 @@ public:
     // stacks so nested loops compose correctly.
     struct BreakList {
         uint32_t loop_id = 0;
+        uint32_t target_scope_depth = 0;
         std::vector<uint32_t> patches;
     };
+    struct ContinueTarget {
+        uint32_t ip = 0;
+        uint32_t target_scope_depth = 0;
+    };
     std::vector<BreakList> active_breaks_;
-    std::vector<uint32_t> active_continues_;
+    std::vector<ContinueTarget> active_continues_;
+    uint32_t scope_depth_ = 0;
     uint32_t loop_seq_ = 0;
+
+    void emit_pop_scopes_to(uint32_t target_depth, int32_t line) {
+        for (uint32_t d = scope_depth_; d > target_depth; --d) {
+            emit(OpCode::POP_SCOPE, 0, 0, line);
+        }
+    }
+
+    void predeclare_fn_names(const std::vector<StmtPtr>& stmts) {
+        if (name_scopes_.empty()) name_scopes_.emplace_back();
+        for (const auto& st : stmts) {
+            if (auto* fn = dynamic_cast<const FnDecl*>(st.get())) {
+                if (name_scopes_.back().find(fn->name) == name_scopes_.back().end()) {
+                    declare_name(fn->name);
+                }
+            }
+        }
+    }
 
     std::string declare_name(const std::string& name) {
         if (name_scopes_.empty()) name_scopes_.emplace_back();
@@ -238,6 +261,7 @@ public:
         name_scopes_.emplace_back();
         bool terminated = false;
         try {
+            predeclare_fn_names(blk->statements);
             for (const auto& st : blk->statements) {
                 if (terminated) {
                     ++prog.eliminated_dead_ops;
@@ -260,7 +284,7 @@ public:
 
         if (auto* ls = dynamic_cast<const LetStmt*>(s)) {
             compile_expr(ls->initializer.get());
-            emit(OpCode::DEFINE_VAR, prog.add_name(declare_name(ls->name)), 0, line);
+            emit(OpCode::DEFINE_VAR, prog.add_name(declare_name(ls->name)), ls->is_const ? 2u : 0u, line);
         } else if (auto* vs = dynamic_cast<const VarStmt*>(s)) {
             compile_expr(vs->initializer.get());
             emit(OpCode::DEFINE_VAR, prog.add_name(declare_name(vs->name)), 1, line);
@@ -310,9 +334,8 @@ public:
             }
         } else if (auto* ws = dynamic_cast<const WhileStmt*>(s)) {
             uint32_t loop_start = static_cast<uint32_t>(prog.code.size());
-            // REX-v4.1.0 P2: `continue` inside a while loop jumps back here.
-            active_continues_.push_back(loop_start);
-            active_breaks_.push_back({0, {}});
+            active_continues_.push_back({loop_start, scope_depth_});
+            active_breaks_.push_back({0, scope_depth_, {}});
             compile_expr(ws->condition.get());
             uint32_t jf = emit(OpCode::JUMP_IF_FALSE, 0, 0, line);
             compile_block(ws->body.get());
@@ -324,22 +347,6 @@ public:
             active_continues_.pop_back();
             for (uint32_t b : breaks) patch_jump(b, while_end);
         } else if (auto* fs = dynamic_cast<const ForStmt*>(s)) {
-            // REX-v4.1.0 P2: `for v in arr { ... }`. v4.0.0's BytecodeCompiler
-            // simply threw here, which killed the VM on 4 of 12 shipped examples.
-            //
-            // Layout (all state lives in hidden slot variables so break/continue
-            // and nested loops compose without user-visible temporaries):
-            //   __rex_it_N   = <iterable>
-            //   __rex_idx_N  = 0
-            // top:
-            //   ITER_NEXT            ; [arr, i] -> [arr, i, elem] or [arr, i, null]
-            //   DUP / LOAD_NULL / EQ / JUMP_IF_FALSE -> not exhausted
-            //   <pop the null> ; JUMP end
-            // not exhausted:
-            //   DEFINE_VAR v=x (in the enclosing scope, matching the interpreter)
-            //   <body>
-            //   JUMP top
-            // end:
             compile_expr(fs->iterable.get());
             name_scopes_.emplace_back();
             const std::string it_name = "$__rex_iterable_" + std::to_string(loop_seq_);
@@ -347,7 +354,6 @@ public:
             const uint32_t my_seq = loop_seq_++;
             const std::string loop_var_name = declare_name(fs->var_name);
 
-            // Hidden index state is mutable because STORE_VAR advances it.
             emit(OpCode::DEFINE_VAR, prog.add_name(it_name), 1, line);
             emit(OpCode::LOAD_CONST, prog.add_const_int(0), 0, line);
             emit(OpCode::DEFINE_VAR, prog.add_name(idx_name), 1, line);
@@ -356,91 +362,104 @@ public:
             emit(OpCode::LOAD_VAR, prog.add_name(it_name), 0, line);
             emit(OpCode::LOAD_VAR, prog.add_name(idx_name), 0, line);
             emit(OpCode::ITER_NEXT, 0, 0, line);
-            // Stack: [.., idx'] [elem|null]
-            emit(OpCode::DUP, 0, 0, line);          // [idx', elem, elem]
-            emit(OpCode::LOAD_NULL, 0, 0, line);    // [idx', elem, elem, null]
-            emit(OpCode::EQ, 0, 0, line);           // [idx', elem, exhausted?]
+            emit(OpCode::DUP, 0, 0, line);
+            emit(OpCode::LOAD_NULL, 0, 0, line);
+            emit(OpCode::EQ, 0, 0, line);
             uint32_t jf = emit(OpCode::JUMP_IF_FALSE, 0, 0, line);
-            // Exhausted: ITER_NEXT pushed [i, null]; drop both and stop.
             emit(OpCode::POP, 0, 0, line);
             emit(OpCode::POP, 0, 0, line);
             uint32_t jend = emit(OpCode::JUMP, 0, 0, line);
             patch_jump(jf, static_cast<uint32_t>(prog.code.size()));
-            // Not exhausted. Stack is [idx', elem].
-            //
-            // DEFINE_VAR pops its operand, so binding `elem` leaves [idx']; the
-            // advanced index is then written back by loading it from the stack
-            // value we still hold. To avoid an extra opcode we store the index
-            // first using a duplicate of it rather than of `elem`:
-            //   [idx', elem] -> DEFINE_VAR v   (pops elem, v: int) -> [idx']
+
+            // Each iteration gets its own child Environment so closures created
+            // inside the loop capture the iteration's binding instead of sharing one.
+            const uint32_t outer_scope_depth = scope_depth_;
+            emit(OpCode::PUSH_SCOPE, 0, 0, line);
+            ++scope_depth_;
             emit(OpCode::DEFINE_VAR, prog.add_name(loop_var_name), 0, line);
-            // Persist idx' for the next iteration: STORE_VAR needs the value on
-            // top, and it is already there.
             emit(OpCode::STORE_VAR, prog.add_name(idx_name), 0, line);
 
             std::vector<uint32_t> breaks;
-            active_breaks_.push_back({my_seq, {}});
-            // `continue` in a for-loop must still advance the hidden index, so it
-            // re-enters the ITER_NEXT at loop_top -- the same target as the
-            // back-edge. That is exactly what we push here.
-            active_continues_.push_back(loop_top);
-            compile_block(fs->body.get());
+            active_breaks_.push_back({my_seq, outer_scope_depth, {}});
+            active_continues_.push_back({loop_top, outer_scope_depth});
+            try {
+                compile_block(fs->body.get());
+            } catch (...) {
+                active_breaks_.pop_back();
+                active_continues_.pop_back();
+                scope_depth_ = outer_scope_depth;
+                name_scopes_.pop_back();
+                throw;
+            }
             breaks = std::move(active_breaks_.back().patches);
             active_breaks_.pop_back();
             active_continues_.pop_back();
 
+            emit(OpCode::POP_SCOPE, 0, 0, line);
+            scope_depth_ = outer_scope_depth;
             emit(OpCode::JUMP, loop_top, 0, line);
             const uint32_t loop_end = static_cast<uint32_t>(prog.code.size());
             patch_jump(jend, loop_end);
             for (uint32_t b : breaks) patch_jump(b, loop_end);
             name_scopes_.pop_back();
-            // The index slot is intentionally left defined; it is namespaced and
-            // invisible to user code, and dropping it would break `continue`
-            // paths that still need it.
         } else if (dynamic_cast<const BreakStmt*>(s)) {
             if (active_breaks_.empty()) {
                 throw std::runtime_error("BytecodeCompiler: 'break' outside of a loop at line " +
                                          std::to_string(line));
             }
+            emit_pop_scopes_to(active_breaks_.back().target_scope_depth, line);
             active_breaks_.back().patches.push_back(emit(OpCode::JUMP, 0, 0, line));
         } else if (dynamic_cast<const ContinueStmt*>(s)) {
             if (active_continues_.empty()) {
                 throw std::runtime_error("BytecodeCompiler: 'continue' outside of a loop at line " +
                                          std::to_string(line));
             }
-            emit(OpCode::JUMP, active_continues_.back(), 0, line);
+            const auto target = active_continues_.back();
+            emit_pop_scopes_to(target.target_scope_depth, line);
+            emit(OpCode::JUMP, target.ip, 0, line);
         } else if (auto* fn = dynamic_cast<const FnDecl*>(s)) {
-            uint32_t skip_jmp = emit(OpCode::JUMP, 0, 0, line);
+            if (name_scopes_.empty()) name_scopes_.emplace_back();
+            std::string emitted_fn_name;
+            auto existing = name_scopes_.back().find(fn->name);
+            if (existing != name_scopes_.back().end()) emitted_fn_name = existing->second;
+            else emitted_fn_name = declare_name(fn->name);
+
+            uint32_t skip_jmp = emit(OpCode::JUMP, 0, 0, 0);
             BcFunction bf;
             bf.name = fn->name;
-            auto enclosing_names = std::move(name_scopes_);
-            name_scopes_.clear();
             name_scopes_.emplace_back();
             for (const auto& p : fn->params) bf.params.push_back(declare_name(p.name));
             bf.entry_ip = static_cast<uint32_t>(prog.code.size());
             auto enclosing_breaks = std::move(active_breaks_);
             auto enclosing_continues = std::move(active_continues_);
+            uint32_t enclosing_scope_depth = scope_depth_;
             active_breaks_.clear();
             active_continues_.clear();
+            scope_depth_ = 0;
             bool ret = false;
             try {
                 ret = compile_block(fn->body.get());
             } catch (...) {
                 active_breaks_ = std::move(enclosing_breaks);
                 active_continues_ = std::move(enclosing_continues);
-                name_scopes_ = std::move(enclosing_names);
+                scope_depth_ = enclosing_scope_depth;
+                name_scopes_.pop_back();
                 throw;
             }
             active_breaks_ = std::move(enclosing_breaks);
             active_continues_ = std::move(enclosing_continues);
-            name_scopes_ = std::move(enclosing_names);
+            scope_depth_ = enclosing_scope_depth;
+            name_scopes_.pop_back();
             if (!ret) {
                 emit(OpCode::LOAD_NULL, 0, 0, line);
                 emit(OpCode::RETURN, 0, 0, line);
             }
             bf.end_ip = static_cast<uint32_t>(prog.code.size());
+            uint32_t fn_idx = static_cast<uint32_t>(prog.functions.size());
             prog.functions.push_back(std::move(bf));
             patch_jump(skip_jmp, static_cast<uint32_t>(prog.code.size()));
+            emit(OpCode::MAKE_CLOSURE, fn_idx, 0, line);
+            emit(OpCode::DEFINE_VAR, prog.add_name(emitted_fn_name), 0, line);
         } else if (auto* model = dynamic_cast<const ModelDecl*>(s)) {
             BcModel bc_model;
             bc_model.name = model->name;
@@ -459,8 +478,12 @@ public:
             uint32_t model_index = static_cast<uint32_t>(prog.models.size());
             prog.models.push_back(std::move(bc_model));
             emit(OpCode::MODEL_DECL, prog.add_name(model->name), model_index, line);
-        } else if (dynamic_cast<const ImportStmt*>(s)) {
-            // Imports are resolved in ModuleGraph
+        } else if (auto* imp = dynamic_cast<const ImportStmt*>(s)) {
+            if (imp->alias.has_value()) {
+                throw std::runtime_error("BytecodeCompiler: aliased imports ('import ... as " +
+                                         *imp->alias + "') are not supported in the bytecode VM at line " +
+                                         std::to_string(line));
+            }
         } else {
             throw std::runtime_error("BytecodeCompiler: unsupported statement at line " + std::to_string(line));
         }
@@ -472,7 +495,9 @@ public:
 
 BytecodeProgram BytecodeCompiler::compile_program(const Program& prog) {
     CompilerImpl impl;
+    impl.prog.version = 2;
     impl.name_scopes_.emplace_back();
+    impl.predeclare_fn_names(prog.statements);
     for (const auto& st : prog.statements) {
         impl.compile_stmt(st.get());
     }
@@ -482,10 +507,22 @@ BytecodeProgram BytecodeCompiler::compile_program(const Program& prog) {
 
 BytecodeProgram BytecodeCompiler::compile_graph(const ModuleGraph& graph) {
     CompilerImpl impl;
-    for (const auto& [mname, mod] : graph.modules) {
-        (void)mname;
-        for (const auto& st : mod->program.statements) {
-            impl.compile_stmt(st.get());
+    impl.prog.version = 2;
+    impl.name_scopes_.emplace_back();
+    if (!graph.topo_order.empty()) {
+        for (const auto* mod : graph.topo_order) {
+            impl.predeclare_fn_names(mod->program.statements);
+            for (const auto& st : mod->program.statements) {
+                impl.compile_stmt(st.get());
+            }
+        }
+    } else {
+        for (const auto& [mname, mod] : graph.modules) {
+            (void)mname;
+            impl.predeclare_fn_names(mod->program.statements);
+            for (const auto& st : mod->program.statements) {
+                impl.compile_stmt(st.get());
+            }
         }
     }
     impl.emit(OpCode::HALT);

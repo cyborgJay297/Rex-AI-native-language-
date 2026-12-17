@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 
@@ -62,6 +63,26 @@ inline bool checked_i64_neg(int64_t a, int64_t& out) noexcept {
 inline bool checked_i64_abs(int64_t a, int64_t& out) noexcept {
     if (a == std::numeric_limits<int64_t>::min()) return false;
     out = a < 0 ? -a : a;
+    return true;
+}
+
+inline bool checked_double_to_i64(double v, int64_t& out) noexcept {
+    if (!std::isfinite(v)) return false;
+    double t = std::trunc(v);
+    // -2^63 and +2^63 are exact in IEEE-754 double; INT64_MAX (2^63 - 1) is not.
+    constexpr double kMin = -9223372036854775808.0;
+    constexpr double kMaxExclusive = 9223372036854775808.0;
+    if (t < kMin || t >= kMaxExclusive) return false;
+    out = static_cast<int64_t>(t);
+    return true;
+}
+
+inline bool checked_double_to_u64(double v, uint64_t& out) noexcept {
+    if (!std::isfinite(v)) return false;
+    double t = std::trunc(v);
+    constexpr double kMaxExclusive = 18446744073709551616.0;
+    if (t < 0.0 || t >= kMaxExclusive) return false;
+    out = static_cast<uint64_t>(t);
     return true;
 }
 

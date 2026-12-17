@@ -16,9 +16,26 @@ std::string trim(const std::string& s) {
 }
 
 
+constexpr const char* kSupportedTensorDtypes =
+    "bool, i8, u8, i16, u16, i32, u32, i64, u64, f16, bf16, f32, f64";
+
 bool is_supported_tensor_dtype(const std::string& dtype) {
-    return dtype == "f16" || dtype == "bf16" || dtype == "f32" || dtype == "f64" ||
-           dtype == "i8"  || dtype == "i32"  || dtype == "i64";
+    return dtype == "bool" ||
+           dtype == "i8"  || dtype == "u8"  ||
+           dtype == "i16" || dtype == "u16" ||
+           dtype == "i32" || dtype == "u32" ||
+           dtype == "i64" || dtype == "u64" ||
+           dtype == "f16" || dtype == "bf16" || dtype == "f32" || dtype == "f64";
+}
+
+size_t find_top_level_comma(const std::string& inner) {
+    size_t nesting = 0;
+    for (size_t i = 0; i < inner.size(); ++i) {
+        if (inner[i] == '<' || inner[i] == '[') ++nesting;
+        else if ((inner[i] == '>' || inner[i] == ']') && nesting > 0) --nesting;
+        else if (inner[i] == ',' && nesting == 0) return i;
+    }
+    return std::string::npos;
 }
 
 bool is_valid_dim(const std::string& dim) {
@@ -118,6 +135,21 @@ TypePtr Type::make_enum(std::string name, std::vector<std::string> variants) {
     return t;
 }
 
+TypePtr Type::make_option(TypePtr inner) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Option;
+    t->elem_type = std::move(inner);
+    return t;
+}
+
+TypePtr Type::make_result(TypePtr ok_type, TypePtr err_type) {
+    auto t = std::make_shared<Type>();
+    t->kind = TypeKind::Result;
+    t->elem_type = std::move(ok_type);
+    t->err_type = std::move(err_type);
+    return t;
+}
+
 TypePtr Type::make_function(std::vector<TypePtr> params, TypePtr ret) {
     auto t = std::make_shared<Type>();
     t->kind = TypeKind::Function;
@@ -147,6 +179,11 @@ std::string Type::to_string() const {
         }
         case TypeKind::Map:
             return "map<str, " + (elem_type ? elem_type->to_string() : std::string("any")) + ">";
+        case TypeKind::Option:
+            return "Option<" + (elem_type ? elem_type->to_string() : std::string("any")) + ">";
+        case TypeKind::Result:
+            return "Result<" + (elem_type ? elem_type->to_string() : std::string("any")) + ", " +
+                   (err_type ? err_type->to_string() : std::string("any")) + ">";
         case TypeKind::Tensor: {
             std::ostringstream oss;
             oss << "tensor<" << (tensor_dtype.empty() ? "f32" : tensor_dtype) << ">[";
@@ -197,16 +234,7 @@ TypePtr parse_type_string(const std::string& raw, DiagnosticEngine& diags, const
 
     if (s.rfind("map<", 0) == 0 && s.back() == '>') {
         std::string inner = s.substr(4, s.size() - 5);
-        size_t nesting = 0;
-        size_t comma = std::string::npos;
-        for (size_t i = 0; i < inner.size(); ++i) {
-            if (inner[i] == '<' || inner[i] == '[') ++nesting;
-            else if ((inner[i] == '>' || inner[i] == ']') && nesting > 0) --nesting;
-            else if (inner[i] == ',' && nesting == 0) {
-                comma = i;
-                break;
-            }
-        }
+        size_t comma = find_top_level_comma(inner);
         if (comma == std::string::npos) {
             diags.error("E2005", "Map type must be written as map<str, V>", span);
             return Type::make(TypeKind::Unknown);
@@ -218,6 +246,33 @@ TypePtr parse_type_string(const std::string& raw, DiagnosticEngine& diags, const
             return Type::make(TypeKind::Unknown);
         }
         return Type::make_map(std::move(value_type));
+    }
+
+    if (s == "Option") {
+        return Type::make_option(Type::make(TypeKind::Any));
+    }
+    if (s.rfind("Option<", 0) == 0 && s.back() == '>') {
+        std::string inner = trim(s.substr(7, s.size() - 8));
+        if (inner.empty() || find_top_level_comma(inner) != std::string::npos) {
+            diags.error("E2005", "Option type must be written as Option<T>", span);
+            return Type::make(TypeKind::Unknown);
+        }
+        return Type::make_option(parse_type_string(inner, diags, span, user_types));
+    }
+
+    if (s == "Result") {
+        return Type::make_result(Type::make(TypeKind::Any), Type::make(TypeKind::Any));
+    }
+    if (s.rfind("Result<", 0) == 0 && s.back() == '>') {
+        std::string inner = s.substr(7, s.size() - 8);
+        size_t comma = find_top_level_comma(inner);
+        if (comma == std::string::npos) {
+            diags.error("E2005", "Result type must be written as Result<T, E>", span);
+            return Type::make(TypeKind::Unknown);
+        }
+        TypePtr ok_type = parse_type_string(inner.substr(0, comma), diags, span, user_types);
+        TypePtr err_type = parse_type_string(inner.substr(comma + 1), diags, span, user_types);
+        return Type::make_result(std::move(ok_type), std::move(err_type));
     }
 
     if (s == "tensor" || s.rfind("tensor<", 0) == 0 || s.rfind("tensor[", 0) == 0) {
@@ -234,7 +289,7 @@ TypePtr parse_type_string(const std::string& raw, DiagnosticEngine& diags, const
         std::string dtype = trim(s.substr(lt + 1, gt - lt - 1));
         if (!is_supported_tensor_dtype(dtype)) {
             diags.error("E2006",
-                "Unsupported tensor dtype '" + dtype + "' (supported: f16, bf16, f32, f64, i8, i32, i64)",
+                "Unsupported tensor dtype '" + dtype + "' (supported: " + kSupportedTensorDtypes + ")",
                 span);
             return Type::make(TypeKind::Unknown);
         }
@@ -257,7 +312,7 @@ TypePtr parse_type_string(const std::string& raw, DiagnosticEngine& diags, const
         std::string dtype = trim(s.substr(0, lb));
         if (!is_supported_tensor_dtype(dtype)) {
             diags.error("E2006",
-                "Unsupported tensor dtype '" + dtype + "' (supported: f16, bf16, f32, f64, i8, i32, i64)",
+                "Unsupported tensor dtype '" + dtype + "' (supported: " + kSupportedTensorDtypes + ")",
                 span);
             return Type::make(TypeKind::Unknown);
         }
@@ -295,6 +350,15 @@ bool is_assignable(const TypePtr& target, const TypePtr& source) {
         if (!source->elem_type || source->elem_type->kind == TypeKind::Unknown) return true;
         if (!target->elem_type || target->elem_type->kind == TypeKind::Any) return true;
         return is_assignable(target->elem_type, source->elem_type);
+    }
+
+    if (target->kind == TypeKind::Option) {
+        return is_assignable(target->elem_type, source->elem_type);
+    }
+
+    if (target->kind == TypeKind::Result) {
+        return is_assignable(target->elem_type, source->elem_type) &&
+               is_assignable(target->err_type, source->err_type);
     }
 
     if (target->kind == TypeKind::Tensor) {

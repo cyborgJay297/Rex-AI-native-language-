@@ -25,12 +25,15 @@ public:
     struct Binding {
         Value value;
         bool is_mutable;
+        bool is_const = false;
     };
 
-    void define(const std::string& name, Value val, bool is_mutable);
+    void define(const std::string& name, Value val, bool is_mutable, bool is_const = false);
     Value get(const std::string& name, const SourceSpan& span) const;
     void assign(const std::string& name, Value val, const SourceSpan& span);
+    std::shared_ptr<Environment> parent() const { return parent_; }
     const std::unordered_map<std::string, Binding>& bindings() const { return bindings_; }
+    void clear() { bindings_.clear(); }
 
 private:
     std::shared_ptr<Environment> parent_;
@@ -39,8 +42,10 @@ private:
 
 class Interpreter {
 public:
+    static constexpr uint32_t kDefaultMaxCallDepth = 64;
     static constexpr uint32_t kMaxCallDepth = 256;
     explicit Interpreter(std::ostream& out = std::cout);
+    ~Interpreter();
 
     void execute(const Program& program);
     void execute_graph(const ModuleGraph& graph);
@@ -65,7 +70,6 @@ private:
     // raise a catchable RuntimeError instead.
     //
     // Keep an absolute cap because each interpreted call consumes native stack.
-    static constexpr uint32_t kDefaultMaxCallDepth = 64;
     uint32_t max_call_depth_ = kDefaultMaxCallDepth;
     uint32_t call_depth_ = 0;
 

@@ -10,6 +10,7 @@
 #include "runtime/nn.hpp"
 #include "runtime/nn_v4.hpp"
 #include "runtime/tensor.hpp"
+#include "version.hpp"
 #include "vm/compiler.hpp"
 #include "vm/vm.hpp"
 
@@ -38,7 +39,7 @@ double measure_ms(Fn&& fn, int iters = 1) {
 
 int main() {
     const auto& cpu = rex::detect_cpu_info();
-    std::cout << "=== REX v4.0.0 Benchmark Suite ===\n";
+    std::cout << "=== REX v" << rex::kRexVersion << " Benchmark Suite ===\n";
     std::cout << "CPU: " << cpu.model_name << " (" << cpu.arch << ", " << cpu.logical_cores
               << " logical cores, active_simd=" << rex::simd_kind_name(cpu.active_simd) << ")\n\n";
 

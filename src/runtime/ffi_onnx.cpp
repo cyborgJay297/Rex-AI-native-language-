@@ -1,6 +1,7 @@
 #include "runtime/ffi_onnx.hpp"
 
 #include "platform/platform.hpp"
+#include "version.hpp"
 
 #include <cstring>
 #include <fstream>
@@ -105,21 +106,54 @@ std::vector<uint8_t> encode_tensor_proto(const std::string& name, const TensorPt
     return tp;
 }
 
+std::vector<uint8_t> encode_attr_ints(const std::string& name, const std::vector<int64_t>& vals) {
+    std::vector<uint8_t> ap;
+    pb_write_string(ap, 1, name);
+    for (int64_t v : vals) pb_write_int64(ap, 8, v); // ints (field 8; field 7 is floats)
+    pb_write_int64(ap, 20, 7);                       // AttributeType::INTS = 7
+    return ap;
+}
+
 std::vector<uint8_t> encode_node_proto(const std::string& op_type,
                                        const std::vector<std::string>& inputs,
                                        const std::vector<std::string>& outputs,
-                                       const std::string& name) {
+                                       const std::string& name,
+                                       const std::vector<std::vector<uint8_t>>& attrs = {}) {
     std::vector<uint8_t> np;
     for (const auto& in : inputs) pb_write_string(np, 1, in);
     for (const auto& out : outputs) pb_write_string(np, 2, out);
     pb_write_string(np, 3, name);
     pb_write_string(np, 4, op_type);
+    for (const auto& a : attrs) pb_write_bytes(np, 5, a.data(), a.size());
     return np;
 }
 
-std::vector<uint8_t> encode_value_info(const std::string& name) {
+struct OnnxDim {
+    int64_t value = 0;
+    std::string param;
+};
+
+std::vector<uint8_t> encode_value_info(const std::string& name,
+                                       int64_t elem_type,
+                                       const std::vector<OnnxDim>& dims) {
+    std::vector<uint8_t> tensor_type;
+    pb_write_int64(tensor_type, 1, elem_type); // TensorProto.DataType (1 = FLOAT)
+    if (!dims.empty()) {
+        std::vector<uint8_t> shape;
+        for (const auto& d : dims) {
+            std::vector<uint8_t> dim;
+            if (!d.param.empty()) pb_write_string(dim, 2, d.param);
+            else pb_write_int64(dim, 1, d.value);
+            pb_write_bytes(shape, 1, dim.data(), dim.size());
+        }
+        pb_write_bytes(tensor_type, 2, shape.data(), shape.size());
+    }
+    std::vector<uint8_t> type_pb;
+    pb_write_bytes(type_pb, 1, tensor_type.data(), tensor_type.size());
+
     std::vector<uint8_t> vi;
     pb_write_string(vi, 1, name);
+    pb_write_bytes(vi, 2, type_pb.data(), type_pb.size());
     return vi;
 }
 
@@ -269,11 +303,31 @@ double ffi_call_f64(int64_t handle, const std::string& symbol, const std::vector
 
 void export_onnx_binary(const ModelPtr& model, const std::string& path) {
     if (!model) throw std::runtime_error("export_onnx: null model");
+    if (model->layers.empty()) throw std::runtime_error("export_onnx: model has no layers");
 
+    std::vector<OnnxDim> in_dims = {{0, "batch"}};
+    for (const auto& l : model->layers) {
+        if (l.kind == LayerKind::Linear) {
+            in_dims = {{0, "batch"}, {l.in_features, ""}};
+            break;
+        }
+        if (l.kind == LayerKind::Conv2D) {
+            in_dims = {{0, "batch"}, {l.in_features, ""}, {0, "height"}, {0, "width"}};
+            break;
+        }
+        if (l.kind == LayerKind::MaxPool2D || l.kind == LayerKind::AvgPool2D) {
+            in_dims = {{0, "batch"}, {0, "channels"}, {0, "height"}, {0, "width"}};
+            break;
+        }
+    }
+
+    constexpr int64_t kOnnxFloat = 1;
     std::vector<uint8_t> graph_pb;
     pb_write_string(graph_pb, 2, model->name.empty() ? "rex_model" : model->name);
-    pb_write_bytes(graph_pb, 11, encode_value_info("input").data(), encode_value_info("input").size());
+    auto in_vi = encode_value_info("input", kOnnxFloat, in_dims);
+    pb_write_bytes(graph_pb, 11, in_vi.data(), in_vi.size());
 
+    std::vector<OnnxDim> cur_dims = in_dims;
     std::string cur_tensor = "input";
     for (size_t i = 0; i < model->layers.size(); ++i) {
         const auto& l = model->layers[i];
@@ -282,6 +336,7 @@ void export_onnx_binary(const ModelPtr& model, const std::string& path) {
 
         std::string op_type;
         std::vector<std::string> inputs = {cur_tensor};
+        std::vector<std::vector<uint8_t>> attrs;
         if (l.kind == LayerKind::Linear) {
             op_type = "Gemm";
             std::string wn = "w_" + std::to_string(i);
@@ -292,6 +347,7 @@ void export_onnx_binary(const ModelPtr& model, const std::string& path) {
             auto btp = encode_tensor_proto(bn, l.bias);
             pb_write_bytes(graph_pb, 5, wtp.data(), wtp.size());
             pb_write_bytes(graph_pb, 5, btp.data(), btp.size());
+            cur_dims = {{0, "batch"}, {l.out_features, ""}};
         } else if (l.kind == LayerKind::Conv2D) {
             op_type = "Conv";
             std::string wn = "w_" + std::to_string(i);
@@ -302,27 +358,42 @@ void export_onnx_binary(const ModelPtr& model, const std::string& path) {
             auto btp = encode_tensor_proto(bn, l.bias);
             pb_write_bytes(graph_pb, 5, wtp.data(), wtp.size());
             pb_write_bytes(graph_pb, 5, btp.data(), btp.size());
+            int64_t k = l.kernel_size > 0 ? l.kernel_size : 1;
+            int64_t s = l.stride > 0 ? l.stride : 1;
+            int64_t p = l.padding >= 0 ? l.padding : 0;
+            attrs.push_back(encode_attr_ints("kernel_shape", {k, k}));
+            attrs.push_back(encode_attr_ints("strides", {s, s}));
+            attrs.push_back(encode_attr_ints("pads", {p, p, p, p}));
+            cur_dims = {{0, "batch"}, {l.out_features, ""}, {0, "h_" + std::to_string(i)}, {0, "w_" + std::to_string(i)}};
         } else if (l.kind == LayerKind::ReLU) op_type = "Relu";
         else if (l.kind == LayerKind::Sigmoid) op_type = "Sigmoid";
         else if (l.kind == LayerKind::Tanh) op_type = "Tanh";
         else if (l.kind == LayerKind::Softmax) op_type = "Softmax";
-        else if (l.kind == LayerKind::MaxPool2D) op_type = "MaxPool";
-        else if (l.kind == LayerKind::AvgPool2D) op_type = "AveragePool";
-        else throw std::runtime_error("export_onnx: unsupported layer '" + l.describe() + "' for ONNX export");
+        else if (l.kind == LayerKind::MaxPool2D || l.kind == LayerKind::AvgPool2D) {
+            op_type = (l.kind == LayerKind::MaxPool2D) ? "MaxPool" : "AveragePool";
+            int64_t k = l.kernel_size > 0 ? l.kernel_size : 1;
+            int64_t s = l.stride > 0 ? l.stride : k;
+            attrs.push_back(encode_attr_ints("kernel_shape", {k, k}));
+            attrs.push_back(encode_attr_ints("strides", {s, s}));
+            if (cur_dims.size() == 4) {
+                cur_dims[2] = {0, "h_" + std::to_string(i)};
+                cur_dims[3] = {0, "w_" + std::to_string(i)};
+            }
+        } else throw std::runtime_error("export_onnx: unsupported layer '" + l.describe() + "' for ONNX export");
 
-        auto np = encode_node_proto(op_type, inputs, {next_tensor}, node_name);
+        auto np = encode_node_proto(op_type, inputs, {next_tensor}, node_name, attrs);
         pb_write_bytes(graph_pb, 1, np.data(), np.size());
         cur_tensor = next_tensor;
     }
 
-    auto out_vi = encode_value_info("output");
+    auto out_vi = encode_value_info("output", kOnnxFloat, cur_dims);
     pb_write_bytes(graph_pb, 12, out_vi.data(), out_vi.size());
 
     // ModelProto
     std::vector<uint8_t> model_pb;
     pb_write_int64(model_pb, 1, 8); // ir_version = 8
     pb_write_string(model_pb, 2, "REX");
-    pb_write_string(model_pb, 3, "4.1.0");
+    pb_write_string(model_pb, 3, kRexVersion);
     pb_write_bytes(model_pb, 7, graph_pb.data(), graph_pb.size());
 
     // opset_import (field 8): version=17

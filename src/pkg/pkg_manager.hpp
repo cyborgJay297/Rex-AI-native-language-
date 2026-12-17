@@ -82,7 +82,15 @@ private:
     std::vector<LockEntry> resolve_dependencies(
         const Manifest& m,
         const std::map<std::string, std::vector<RegistryPackageVersion>>& reg) const;
-    void install_entry(const LockEntry& entry, const RegistryPackageVersion& ver) const;
+    struct StagedEntry {
+        LockEntry entry;
+        std::string cached_file;
+        std::string staged_file;
+        bool from_cache = false;
+    };
+
+    std::vector<StagedEntry> stage_and_verify(const std::vector<LockEntry>& lock) const;
+    void commit_staged(const std::vector<StagedEntry>& staged) const;
 };
 
 } // namespace rex

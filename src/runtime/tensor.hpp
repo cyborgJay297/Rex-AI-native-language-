@@ -146,6 +146,11 @@ TensorPtr tensor_min(const TensorPtr& a);
 TensorPtr tensor_argmax(const TensorPtr& a, int64_t axis = -1);
 
 // Views & shape manipulation (zero-copy when contiguous/strided)
+std::vector<int64_t> broadcast_shapes(const std::vector<int64_t>& a, const std::vector<int64_t>& b);
+size_t broadcast_flat_index(size_t out_flat,
+                            const std::vector<int64_t>& out_shape,
+                            const std::vector<int64_t>& out_strides,
+                            const TensorPtr& t);
 TensorPtr tensor_reshape(const TensorPtr& a, const std::vector<int64_t>& new_shape);
 TensorPtr tensor_transpose(const TensorPtr& a);
 TensorPtr tensor_slice(const TensorPtr& a, int64_t dim, int64_t start, int64_t end);

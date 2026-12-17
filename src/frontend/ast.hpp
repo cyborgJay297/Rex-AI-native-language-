@@ -114,6 +114,7 @@ struct LetStmt : Stmt {
     std::string name;
     std::optional<std::string> type_annotation;
     ExprPtr initializer;
+    bool is_const = false;
 };
 
 struct VarStmt : Stmt {

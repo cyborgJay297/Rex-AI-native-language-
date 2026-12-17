@@ -33,7 +33,7 @@ private:
     StmtPtr parse_model_decl();
     StmtPtr parse_dataset_decl();
     StmtPtr parse_train_stmt();
-    StmtPtr parse_let_or_var(bool is_mutable);
+    StmtPtr parse_let_or_var(bool is_mutable, bool is_const = false);
     StmtPtr parse_statement();
     std::unique_ptr<BlockStmt> parse_block();
     StmtPtr parse_if_stmt();

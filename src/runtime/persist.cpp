@@ -1,4 +1,5 @@
 #include "runtime/persist.hpp"
+#include "version.hpp"
 
 #include <cstring>
 #include <fstream>

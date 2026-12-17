@@ -65,7 +65,11 @@ DatasetPtr DatasetValue::from_tensors(TensorPtr features, TensorPtr labels, std:
     ds->labels = std::move(labels);
     int64_t F = ds->features->shape[1];
     if (col_names.empty()) {
-        for (int64_t i = 0; i < F; ++i) ds->columns.push_back("f" + std::to_string(i));
+        for (int64_t i = 0; i < F; ++i) {
+            std::string col("f");
+            col += std::to_string(i);
+            ds->columns.push_back(std::move(col));
+        }
     } else {
         if (static_cast<int64_t>(col_names.size()) != F) {
             throw std::runtime_error("Column names count does not match feature dimension");

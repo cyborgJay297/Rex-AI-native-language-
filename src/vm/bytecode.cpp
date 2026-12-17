@@ -1,6 +1,7 @@
 #include "vm/bytecode.hpp"
 
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -44,6 +45,9 @@ const char* opcode_name(OpCode op) {
         case OpCode::MEMBER_GET: return "MEMBER_GET";
         case OpCode::ITER_NEXT: return "ITER_NEXT";
         case OpCode::MODEL_DECL: return "MODEL_DECL";
+        case OpCode::MAKE_CLOSURE: return "MAKE_CLOSURE";
+        case OpCode::PUSH_SCOPE: return "PUSH_SCOPE";
+        case OpCode::POP_SCOPE: return "POP_SCOPE";
         case OpCode::HALT: return "HALT";
     }
     return "UNKNOWN";
@@ -111,6 +115,12 @@ bool validate_bytecode(const BytecodeProgram& prog, std::string& out_error) {
                 }
                 if (ins.b >= prog.models.size()) {
                     out_error = "Invalid model index at ip=" + std::to_string(ip);
+                    return false;
+                }
+                break;
+            case OpCode::MAKE_CLOSURE:
+                if (ins.a >= prog.functions.size()) {
+                    out_error = "Invalid function index in MAKE_CLOSURE at ip=" + std::to_string(ip);
                     return false;
                 }
                 break;
@@ -185,12 +195,16 @@ std::string read_str(const std::vector<uint8_t>& buf, size_t& pos) {
 }
 } // namespace
 
-void save_rexc(const BytecodeProgram& prog, const std::string& path) {
+std::vector<uint8_t> serialize_rexc(const BytecodeProgram& prog) {
     std::string err;
     if (!validate_bytecode(prog, err)) throw std::runtime_error("Cannot save invalid bytecode: " + err);
 
     std::vector<uint8_t> buf;
-    buf.insert(buf.end(), {'R', 'E', 'X', 'C'});
+    buf.reserve(64);
+    buf.push_back('R');
+    buf.push_back('E');
+    buf.push_back('X');
+    buf.push_back('C');
     write_u32(buf, prog.version);
 
     write_u32(buf, static_cast<uint32_t>(prog.constants.size()));
@@ -248,7 +262,11 @@ void save_rexc(const BytecodeProgram& prog, const std::string& path) {
 
     uint64_t csum = fnv1a_64(buf.data(), buf.size());
     write_u64(buf, csum);
+    return buf;
+}
 
+void save_rexc(const BytecodeProgram& prog, const std::string& path) {
+    auto buf = serialize_rexc(prog);
     std::ofstream out(path, std::ios::binary);
     if (!out) throw std::runtime_error("Cannot open '" + path + "' for writing .rexc");
     out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
@@ -256,23 +274,22 @@ void save_rexc(const BytecodeProgram& prog, const std::string& path) {
     if (!out) throw std::runtime_error("Failed writing .rexc file '" + path + "'");
 }
 
-BytecodeProgram load_rexc(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("Cannot open .rexc file '" + path + "'");
-    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (buf.size() < 16) throw std::runtime_error("Invalid .rexc file (too small)");
-    if (buf[0] != 'R' || buf[1] != 'E' || buf[2] != 'X' || buf[3] != 'C') {
+BytecodeProgram load_rexc_from_memory(const uint8_t* data, size_t len) {
+    if (!data || len < 16) throw std::runtime_error("Invalid .rexc file (too small)");
+    if (data[0] != 'R' || data[1] != 'E' || data[2] != 'X' || data[3] != 'C') {
         throw std::runtime_error("Invalid .rexc magic header");
     }
+    const size_t payload_len = len - 8;
     uint64_t expected_csum = 0;
-    size_t csum_pos = buf.size() - 8;
-    expected_csum = read_u64(buf, csum_pos);
-    uint64_t actual_csum = fnv1a_64(buf.data(), buf.size() - 8);
+    for (size_t i = 0; i < 8; ++i) {
+        expected_csum |= static_cast<uint64_t>(data[payload_len + i]) << (i * 8);
+    }
+    uint64_t actual_csum = fnv1a_64(data, payload_len);
     if (expected_csum != actual_csum) {
         throw std::runtime_error(".rexc checksum mismatch (corrupted bytecode cache)");
     }
 
-    buf.resize(buf.size() - 8);
+    std::vector<uint8_t> buf(data, data + payload_len);
     size_t pos = 4;
     BytecodeProgram prog;
     prog.version = read_u32(buf, pos);
@@ -350,6 +367,20 @@ BytecodeProgram load_rexc(const std::string& path) {
         throw std::runtime_error("Invalid .rexc bytecode: " + err);
     }
     return prog;
+}
+
+BytecodeProgram load_rexc(const std::string& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) {
+        throw std::runtime_error("Cannot open .rexc file '" + path + "'");
+    }
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        throw std::runtime_error("'" + path + "' is not a regular file");
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("Cannot open .rexc file '" + path + "'");
+    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return load_rexc_from_memory(buf.data(), buf.size());
 }
 
 std::string disassemble_bytecode(const BytecodeProgram& prog) {

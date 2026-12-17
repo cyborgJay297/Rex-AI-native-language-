@@ -26,20 +26,6 @@ struct UserThrowSignal {
     SourceSpan span;
 };
 
-bool values_equal(const Value& l, const Value& r) {
-    if (l.is_int() && r.is_int()) return std::get<int64_t>(l.data) == std::get<int64_t>(r.data);
-    if (l.is_number() && r.is_number()) return l.as_double() == r.as_double();
-    if (l.is_bool() && r.is_bool()) return std::get<bool>(l.data) == std::get<bool>(r.data);
-    if (l.is_string() && r.is_string()) return std::get<std::string>(l.data) == std::get<std::string>(r.data);
-    if (l.is_null() && r.is_null()) return true;
-    if (l.is_enum() && r.is_enum()) {
-        const auto& le = std::get<EnumValue>(l.data);
-        const auto& re = std::get<EnumValue>(r.data);
-        return le.enum_name == re.enum_name && le.variant_name == re.variant_name;
-    }
-    return false;
-}
-
 void normalize_function_binding(Value& value, Environment* owner) {
     if (!value.is_function()) return;
     auto& function = std::get<FunctionValue>(value.data);
@@ -57,9 +43,9 @@ void materialize_function_closure(Value& value) {
 
 } // namespace
 
-void Environment::define(const std::string& name, Value val, bool is_mutable) {
+void Environment::define(const std::string& name, Value val, bool is_mutable, bool is_const) {
     normalize_function_binding(val, this);
-    bindings_[name] = Binding{std::move(val), is_mutable};
+    bindings_[name] = Binding{std::move(val), is_mutable, is_const};
 }
 
 Value Environment::get(const std::string& name, const SourceSpan& span) const {
@@ -77,7 +63,8 @@ void Environment::assign(const std::string& name, Value val, const SourceSpan& s
     auto it = bindings_.find(name);
     if (it != bindings_.end()) {
         if (!it->second.is_mutable) {
-            throw RuntimeError("Cannot reassign immutable binding '" + name + "' (declared with 'let'; use 'var' for mutable bindings)", span);
+            const char* kw = it->second.is_const ? "const" : "let";
+            throw RuntimeError(std::string("Cannot reassign immutable binding '") + name + "' (declared with '" + kw + "'; use 'var' for mutable bindings)", span);
         }
         normalize_function_binding(val, this);
         it->second.value = std::move(val);
@@ -95,6 +82,10 @@ Interpreter::Interpreter(std::ostream& out)
     register_builtins();
 }
 
+Interpreter::~Interpreter() {
+    if (globals_) globals_->clear();
+}
+
 void Interpreter::register_builtins() {
     register_all_builtins(globals_);
 }
@@ -108,9 +99,18 @@ void Interpreter::execute(const Program& program) {
 void Interpreter::execute_graph(const ModuleGraph& graph) {
     std::unordered_map<const ModuleUnit*, std::shared_ptr<Environment>> module_envs;
     std::unordered_map<const ModuleUnit*, std::vector<std::string>> module_own_names;
+    struct ModuleEnvCleanup {
+        std::unordered_map<const ModuleUnit*, std::shared_ptr<Environment>>& envs;
+        ~ModuleEnvCleanup() {
+            for (auto& [_, env] : envs) {
+                if (env) env->clear();
+            }
+        }
+    } cleanup{module_envs};
 
     for (const ModuleUnit* unit : graph.topo_order) {
         auto mod_env = std::make_shared<Environment>(globals_);
+        module_envs[unit] = mod_env;
 
         // Bind direct imports from their respective isolated module environments
         for (const auto& stmt : unit->program.statements) {
@@ -156,8 +156,6 @@ void Interpreter::execute_graph(const ModuleGraph& graph) {
             else if (auto* s = dynamic_cast<const DatasetDecl*>(stmt.get())) own_names.push_back(s->name);
             exec_stmt(stmt.get(), mod_env);
         }
-
-        module_envs[unit] = std::move(mod_env);
     }
 }
 
@@ -171,7 +169,7 @@ void Interpreter::exec_block(const BlockStmt* block, std::shared_ptr<Environment
 void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) {
     if (auto* s = dynamic_cast<const LetStmt*>(stmt)) {
         Value v = eval_expr(s->initializer.get(), env);
-        env->define(s->name, std::move(v), false);
+        env->define(s->name, std::move(v), false, s->is_const);
     } else if (auto* s = dynamic_cast<const VarStmt*>(stmt)) {
         Value v = eval_expr(s->initializer.get(), env);
         env->define(s->name, std::move(v), true);
@@ -397,11 +395,33 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
 
         for (const auto& cfg : tr->config) {
             Value v = eval_expr(cfg.value.get(), env);
-            if (cfg.key == "optimizer" && v.is_string()) opt_name = std::get<std::string>(v.data);
-            else if (cfg.key == "loss" && v.is_string()) loss_name = std::get<std::string>(v.data);
-            else if (cfg.key == "epochs" && v.is_int()) epochs = v.as_int();
-            else if (cfg.key == "lr" && v.is_number()) lr = v.as_double();
-            else if (cfg.key == "batch" && v.is_int()) batch_size = v.as_int();
+            if (cfg.key == "optimizer") {
+                if (!v.is_string()) throw RuntimeError("'train' config 'optimizer' must be a string", tr->span);
+                opt_name = std::get<std::string>(v.data);
+            } else if (cfg.key == "loss") {
+                if (!v.is_string()) throw RuntimeError("'train' config 'loss' must be a string", tr->span);
+                loss_name = std::get<std::string>(v.data);
+            } else if (cfg.key == "epochs") {
+                if (!v.is_int()) throw RuntimeError("'train' config 'epochs' must be an integer", tr->span);
+                epochs = v.as_int();
+                if (epochs < 0) throw RuntimeError("'train' config 'epochs' must be non-negative", tr->span);
+            } else if (cfg.key == "lr") {
+                if (!v.is_number()) throw RuntimeError("'train' config 'lr' must be a number", tr->span);
+                lr = v.as_double();
+            } else if (cfg.key == "batch") {
+                if (!v.is_int()) throw RuntimeError("'train' config 'batch' must be an integer", tr->span);
+                batch_size = v.as_int();
+            } else {
+                throw RuntimeError("Unknown 'train' configuration key '" + cfg.key +
+                                   "' (supported: optimizer, loss, epochs, lr, batch)", tr->span);
+            }
+        }
+
+        if (opt_name != "adam" && opt_name != "sgd") {
+            throw RuntimeError("Unknown optimizer '" + opt_name + "' in 'train' (supported: adam, sgd)", tr->span);
+        }
+        if (loss_name != "mse" && loss_name != "cross_entropy") {
+            throw RuntimeError("Unknown loss '" + loss_name + "' in 'train' (supported: mse, cross_entropy)", tr->span);
         }
 
         try {
@@ -557,9 +577,20 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
             return it->second;
         }
         if (target.is_map()) {
-            const auto& mp = *std::get<MapPtr>(target.data);
+            const auto& map_ptr = std::get<MapPtr>(target.data);
+            const auto& mp = *map_ptr;
             auto it = mp.find(e->member);
-            if (it == mp.end()) return Value{};
+            if (it == mp.end()) {
+                std::string kind;
+                if (is_result_or_option_map(map_ptr, &kind) &&
+                    (e->member == "unwrap" || e->member == "unwrap_or" ||
+                     e->member == "is_ok" || e->member == "is_err" ||
+                     e->member == "is_some" || e->member == "is_none")) {
+                    throw RuntimeError("Type '" + kind + "' has no method '." + e->member +
+                                       "()'; call '" + e->member + "(value)' instead", e->span);
+                }
+                return Value{};
+            }
             return it->second;
         }
         throw RuntimeError("Cannot access member '." + e->member + "' on value of type '" + target.type_name() + "'", e->span);

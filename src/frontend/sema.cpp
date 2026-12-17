@@ -128,10 +128,19 @@ void SemanticAnalyzer::init_builtins(std::shared_ptr<SemaScope> scope) {
         "ffi_open", "ffi_close", "ffi_call_i64", "ffi_call_f64", "export_onnx", "import_onnx",
         "chan_create", "chan_send", "chan_recv", "chan_close",
         "mutex_create", "mutex_lock", "mutex_unlock",
-        "atomic_create", "atomic_load", "atomic_add", "atomic_cas",
-        "ok", "err", "some", "none", "is_ok", "is_err", "is_some", "is_none", "unwrap", "unwrap_or" 
+        "atomic_create", "atomic_load", "atomic_add", "atomic_cas"
     };
     for (const char* fn : v2_fns) def_builtin(fn, any);
+    def_builtin("ok", Type::make_function({any}, Type::make_result(any, any)));
+    def_builtin("err", Type::make_function({any}, Type::make_result(any, any)));
+    def_builtin("some", Type::make_function({any}, Type::make_option(any)));
+    def_builtin("none", Type::make_function({}, Type::make_option(any)));
+    def_builtin("is_ok", Type::make_function({any}, Type::make(TypeKind::Bool)));
+    def_builtin("is_err", Type::make_function({any}, Type::make(TypeKind::Bool)));
+    def_builtin("is_some", Type::make_function({any}, Type::make(TypeKind::Bool)));
+    def_builtin("is_none", Type::make_function({any}, Type::make(TypeKind::Bool)));
+    def_builtin("unwrap", Type::make_function({any}, any));
+    def_builtin("unwrap_or", Type::make_function({any, any}, any));
 }
 
 void SemanticAnalyzer::analyze(const Program& program) {
@@ -313,13 +322,15 @@ void SemanticAnalyzer::check_stmt(const Stmt* stmt,
         if (s->type_annotation) {
             TypePtr ann = parse_type_string(*s->type_annotation, diags_, s->span, &user_types_);
             if (!is_assignable(ann, init_ty)) {
+                const char* kw = s->is_const ? "const " : "let ";
                 diags_.error("E2010",
-                    "Type mismatch in 'let " + s->name + "': expected '" + ann->to_string() + "', got '" + init_ty->to_string() + "'",
+                    std::string("Type mismatch in '") + kw + s->name + "': expected '" + ann->to_string() + "', got '" + init_ty->to_string() + "'",
                     s->span);
             }
             final_ty = ann;
         }
-        if (!scope->define(Symbol{s->name, final_ty, false, false, nullptr, s->span})) {
+        Symbol sym{s->name, final_ty, false, false, nullptr, s->span, nullptr, s->is_const};
+        if (!scope->define(sym)) {
             diags_.error("E2002", "Duplicate declaration of '" + s->name + "' in the same scope", s->span);
         }
     } else if (auto* s = dynamic_cast<const VarStmt*>(stmt)) {
@@ -345,7 +356,8 @@ void SemanticAnalyzer::check_stmt(const Stmt* stmt,
             return;
         }
         if (!sym->is_mutable) {
-            diags_.error("E2003", "Cannot reassign immutable binding '" + s->name + "' (declared with 'let'; use 'var' to allow mutation)", s->span);
+            const char* kw = sym->is_const ? "const" : "let";
+            diags_.error("E2003", std::string("Cannot reassign immutable binding '") + s->name + "' (declared with '" + kw + "'; use 'var' to allow mutation)", s->span);
         }
         if (!is_assignable(sym->type, val_ty)) {
             diags_.error("E2010",
@@ -539,7 +551,35 @@ void SemanticAnalyzer::check_stmt(const Stmt* stmt,
             diags_.error("E2010", "'" + tr->dataset_name + "' is not a dataset", tr->span);
         }
         for (const auto& cfg : tr->config) {
-            check_expr(cfg.value.get(), scope);
+            TypePtr val_ty = check_expr(cfg.value.get(), scope);
+            if (cfg.key == "optimizer") {
+                if (val_ty->kind != TypeKind::Str && val_ty->kind != TypeKind::Any && val_ty->kind != TypeKind::Unknown) {
+                    diags_.error("E2010", "'train' config 'optimizer' must be 'str', got '" + val_ty->to_string() + "'", cfg.value->span);
+                } else if (auto* sl = dynamic_cast<const StringLitExpr*>(cfg.value.get())) {
+                    if (sl->value != "adam" && sl->value != "sgd") {
+                        diags_.error("E2017", "Unknown optimizer '" + sl->value + "' in 'train' (supported: adam, sgd)", cfg.value->span);
+                    }
+                }
+            } else if (cfg.key == "loss") {
+                if (val_ty->kind != TypeKind::Str && val_ty->kind != TypeKind::Any && val_ty->kind != TypeKind::Unknown) {
+                    diags_.error("E2010", "'train' config 'loss' must be 'str', got '" + val_ty->to_string() + "'", cfg.value->span);
+                } else if (auto* sl = dynamic_cast<const StringLitExpr*>(cfg.value.get())) {
+                    if (sl->value != "mse" && sl->value != "cross_entropy") {
+                        diags_.error("E2017", "Unknown loss '" + sl->value + "' in 'train' (supported: mse, cross_entropy)", cfg.value->span);
+                    }
+                }
+            } else if (cfg.key == "epochs" || cfg.key == "batch") {
+                if (val_ty->kind != TypeKind::I64 && val_ty->kind != TypeKind::Any && val_ty->kind != TypeKind::Unknown) {
+                    diags_.error("E2010", "'train' config '" + cfg.key + "' must be 'i64', got '" + val_ty->to_string() + "'", cfg.value->span);
+                }
+            } else if (cfg.key == "lr") {
+                if (!val_ty->is_numeric() && val_ty->kind != TypeKind::Any && val_ty->kind != TypeKind::Unknown) {
+                    diags_.error("E2010", "'train' config 'lr' must be numeric, got '" + val_ty->to_string() + "'", cfg.value->span);
+                }
+            } else {
+                diags_.error("E2017", "Unknown 'train' configuration key '" + cfg.key +
+                             "' (supported: optimizer, loss, epochs, lr, batch)", cfg.value->span);
+            }
         }
     }
 }
@@ -569,6 +609,36 @@ TypePtr SemanticAnalyzer::check_call_args(const TypePtr& fn_type,
             }
         }
         return fn_type->return_type;
+    }
+
+    if (!fn_decl) {
+        if (fn_name == "ok" && arg_types.size() == 1) {
+            return Type::make_result(arg_types[0], Type::make(TypeKind::Any));
+        }
+        if (fn_name == "err" && arg_types.size() == 1) {
+            return Type::make_result(Type::make(TypeKind::Any), arg_types[0]);
+        }
+        if (fn_name == "some" && arg_types.size() == 1) {
+            return Type::make_option(arg_types[0]);
+        }
+        if (fn_name == "none" && arg_types.empty()) {
+            return Type::make_option(Type::make(TypeKind::Any));
+        }
+        if (fn_name == "unwrap" && arg_types.size() == 1 && arg_types[0]) {
+            if ((arg_types[0]->kind == TypeKind::Result || arg_types[0]->kind == TypeKind::Option) && arg_types[0]->elem_type) {
+                return arg_types[0]->elem_type;
+            }
+            return Type::make(TypeKind::Any);
+        }
+        if (fn_name == "unwrap_or" && arg_types.size() == 2 && arg_types[0]) {
+            if ((arg_types[0]->kind == TypeKind::Result || arg_types[0]->kind == TypeKind::Option) &&
+                arg_types[0]->elem_type &&
+                arg_types[0]->elem_type->kind != TypeKind::Any &&
+                arg_types[0]->elem_type->kind != TypeKind::Unknown) {
+                return arg_types[0]->elem_type;
+            }
+            return arg_types[1] ? arg_types[1] : Type::make(TypeKind::Any);
+        }
     }
 
     if (fn_name == "abs" && arg_types.size() == 1) {
@@ -657,6 +727,15 @@ TypePtr SemanticAnalyzer::check_expr(const Expr* expr, std::shared_ptr<SemaScope
                 return Type::make(TypeKind::Unknown);
             }
             return fit->second;
+        }
+        if (target_ty->kind == TypeKind::Result || target_ty->kind == TypeKind::Option) {
+            if (e->member == "unwrap" || e->member == "unwrap_or" ||
+                e->member == "is_ok" || e->member == "is_err" ||
+                e->member == "is_some" || e->member == "is_none") {
+                diags_.error("E2017", "Type '" + target_ty->to_string() + "' has no method '." + e->member +
+                             "()'; call '" + e->member + "(value)' instead", e->span);
+                return Type::make(TypeKind::Unknown);
+            }
         }
         if (target_ty->kind == TypeKind::Any || target_ty->kind == TypeKind::Unknown) {
             return Type::make(TypeKind::Any);

@@ -27,6 +27,7 @@ struct FunctionValue {
     std::shared_ptr<Environment> closure;
     std::function<Value(const std::vector<Value>&)> native_fn;
     std::weak_ptr<Environment> weak_closure;
+    int32_t bc_fn_index = -1;
 };
 
 struct StructInstance {
@@ -123,5 +124,8 @@ struct Value {
     std::string type_name() const;
     std::string to_string() const;
 };
+
+bool values_equal(const Value& l, const Value& r);
+bool is_result_or_option_map(const MapPtr& mp, std::string* kind_out = nullptr);
 
 } // namespace rex

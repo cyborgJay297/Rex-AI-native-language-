@@ -97,19 +97,25 @@ std::string Parser::parse_type_annotation() {
     if (check(TokenKind::KwTensor)) {
         ty += advance().lexeme;
         if (match(TokenKind::Less)) {
-            ty += "<" + parse_type_annotation();
+            std::string inner = parse_type_annotation();
+            ty.push_back('<');
+            ty += inner;
             consume(TokenKind::Greater, "E1001", "Expected '>' in tensor type");
-            ty += ">";
+            ty.push_back('>');
         }
     } else if (check(TokenKind::Ident)) {
         ty += advance().lexeme;
         if (match(TokenKind::Less)) {
-            ty += "<" + parse_type_annotation();
+            std::string first_arg = parse_type_annotation();
+            ty.push_back('<');
+            ty += first_arg;
             if (match(TokenKind::Comma)) {
-                ty += ", " + parse_type_annotation();
+                std::string second_arg = parse_type_annotation();
+                ty += ", ";
+                ty += second_arg;
             }
             consume(TokenKind::Greater, "E1001", "Expected '>' in generic type");
-            ty += ">";
+            ty.push_back('>');
         }
     } else {
         diags_.error("E1002", "Expected type name", peek().span);
@@ -170,7 +176,8 @@ StmtPtr Parser::parse_declaration() {
     if (match(TokenKind::KwModel)) return parse_model_decl();
     if (match(TokenKind::KwDataset)) return parse_dataset_decl();
     if (match(TokenKind::KwTrain)) return parse_train_stmt();
-    if (match(TokenKind::KwLet) || match(TokenKind::KwConst)) return parse_let_or_var(false);
+    if (match(TokenKind::KwLet)) return parse_let_or_var(false, false);
+    if (match(TokenKind::KwConst)) return parse_let_or_var(false, true);
     if (match(TokenKind::KwVar)) return parse_let_or_var(true);
     return parse_statement();
 }
@@ -372,7 +379,7 @@ StmtPtr Parser::parse_dataset_decl() {
     return ds;
 }
 
-StmtPtr Parser::parse_let_or_var(bool is_mutable) {
+StmtPtr Parser::parse_let_or_var(bool is_mutable, bool is_const) {
     Token name_tok = consume(TokenKind::Ident, "E1040", "Expected variable name");
     std::optional<std::string> ty;
     if (match(TokenKind::Colon)) {
@@ -395,6 +402,7 @@ StmtPtr Parser::parse_let_or_var(bool is_mutable) {
         s->name = name_tok.lexeme;
         s->type_annotation = std::move(ty);
         s->initializer = std::move(init);
+        s->is_const = is_const;
         return s;
     }
 }

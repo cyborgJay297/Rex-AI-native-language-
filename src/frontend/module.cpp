@@ -14,6 +14,8 @@ namespace rex {
 namespace {
 
 bool read_file_text(const fs::path& p, std::string& out) {
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec) || ec) return false;
     std::ifstream in(p);
     if (!in) return false;
     std::ostringstream ss;

@@ -1,6 +1,6 @@
-# REX v4.0.0 ONNX Compatibility Matrix
+# REX v4.1.1 ONNX Compatibility Matrix
 
-REX v4.0.0 provides a native binary Protobuf ONNX encoder and decoder (`src/runtime/ffi_onnx.cpp`) without requiring external `libprotobuf` or Python dependencies.
+REX v4.1.1 provides a native binary Protobuf ONNX encoder and decoder (`src/runtime/ffi_onnx.cpp`) without requiring external `libprotobuf` or Python dependencies.
 
 ## Supported Scope
 - **Format:** Standard binary Protobuf (`ModelProto`, `GraphProto`, `NodeProto`, `TensorProto`, `ValueInfoProto`), `ir_version = 8`, `opset_import = 17` (`ai.onnx`).
