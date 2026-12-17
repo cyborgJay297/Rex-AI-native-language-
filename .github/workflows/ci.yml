@@ -173,4 +173,4 @@ jobs:
           cmake --build build-cmake --target rex_fuzz
 
       - name: Fuzz for a fixed time budget
-        run: ./build-cmake/rex_fuzz --duration-seconds 60
+        run: ./build-cmake/rex_fuzz --duration-seconds 60 --seed "${{ github.run_id }}"

@@ -152,7 +152,7 @@ PackageManager::Manifest PackageManager::read_manifest() const {
         }
         auto eq = line.find('=');
         if (eq == std::string::npos) continue;
-        std::string k = trim(line.substr(0, eq));
+        std::string k = unquote(line.substr(0, eq));
         std::string v = unquote(line.substr(eq + 1));
         if (section == "package" || section.empty()) {
             if (k == "name") m.name = v;
@@ -546,6 +546,9 @@ int PackageManager::cmd_add(const std::string& pkg, const std::string& constrain
 }
 
 int PackageManager::cmd_remove(const std::string& pkg) {
+    if (!is_safe_pkg_name(pkg)) {
+        throw std::runtime_error("Unsafe package name rejected: " + pkg);
+    }
     Manifest m = read_manifest();
     if (m.deps.erase(pkg) == 0) {
         throw std::runtime_error("Package '" + pkg + "' is not in rex.toml dependencies");

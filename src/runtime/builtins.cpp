@@ -46,12 +46,16 @@ void flatten_nested_array(const Value& v,
                           const std::vector<int64_t>& shape,
                           std::vector<double>& flat,
                           size_t depth,
-                          bool& all_bool) {
+                          bool& all_bool,
+                          bool* all_int = nullptr,
+                          std::vector<int64_t>* flat_i64 = nullptr) {
     if (v.is_bool()) {
         if (depth != shape.size()) {
             throw RuntimeError("tensor_from(): inconsistent nesting depth");
         }
-        flat.push_back(std::get<bool>(v.data) ? 1.0 : 0.0);
+        bool bv = std::get<bool>(v.data);
+        flat.push_back(bv ? 1.0 : 0.0);
+        if (flat_i64) flat_i64->push_back(bv ? 1 : 0);
         return;
     }
     if (v.is_number()) {
@@ -59,7 +63,14 @@ void flatten_nested_array(const Value& v,
             throw RuntimeError("tensor_from(): inconsistent nesting depth");
         }
         all_bool = false;
-        flat.push_back(v.as_double());
+        if (v.is_int()) {
+            int64_t iv = std::get<int64_t>(v.data);
+            flat.push_back(static_cast<double>(iv));
+            if (flat_i64) flat_i64->push_back(iv);
+        } else {
+            if (all_int) *all_int = false;
+            flat.push_back(std::get<double>(v.data));
+        }
         return;
     }
     if (!v.is_array()) {
@@ -76,7 +87,7 @@ void flatten_nested_array(const Value& v,
         throw RuntimeError("tensor_from(): ragged/non-rectangular array");
     }
     for (const auto& el : vec) {
-        flatten_nested_array(el, shape, flat, depth + 1, all_bool);
+        flatten_nested_array(el, shape, flat, depth + 1, all_bool, all_int, flat_i64);
     }
 }
 
@@ -124,7 +135,7 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         } else {
             throw RuntimeError("range() expects (end) or (start, end) integer arguments");
         }
-        auto vec = std::make_shared<std::vector<Value>>();
+        auto vec = make_array();
         if (start < end) {
             const uint64_t count = static_cast<uint64_t>(end) - static_cast<uint64_t>(start);
             constexpr uint64_t kMaxRangeElements = 10000000ULL;
@@ -177,7 +188,7 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         if (s < 0 || e > static_cast<int64_t>(vec.size()) || s > e) {
             throw RuntimeError("slice() indices out of range");
         }
-        auto out = std::make_shared<std::vector<Value>>(vec.begin() + s, vec.begin() + e);
+        auto out = make_array(vec.begin() + s, vec.begin() + e);
         return Value(out);
     });
 
@@ -187,7 +198,7 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         }
         const auto& a = *std::get<ArrayPtr>(args[0].data);
         const auto& b = *std::get<ArrayPtr>(args[1].data);
-        auto out = std::make_shared<std::vector<Value>>(a.begin(), a.end());
+        auto out = make_array(a.begin(), a.end());
         out->insert(out->end(), b.begin(), b.end());
         return Value(out);
     });
@@ -204,8 +215,15 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         }
         if (args[0].is_bool()) return Value(static_cast<int64_t>(std::get<bool>(args[0].data) ? 1 : 0));
         if (args[0].is_string()) {
-            try { return Value(static_cast<int64_t>(std::stoll(std::get<std::string>(args[0].data)))); }
-            catch (...) { throw RuntimeError("to_int(): invalid integer string"); }
+            int64_t out = 0;
+            const ParseNumStatus st = parse_decimal_i64(std::get<std::string>(args[0].data), out);
+            if (st == ParseNumStatus::OutOfRange) {
+                throw RuntimeError("to_int(): value out of i64 range");
+            }
+            if (st != ParseNumStatus::Ok) {
+                throw RuntimeError("to_int(): invalid integer string");
+            }
+            return Value(out);
         }
         throw RuntimeError("to_int() unsupported for type '" + args[0].type_name() + "'");
     });
@@ -214,8 +232,15 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         if (args.size() != 1) throw RuntimeError("to_float() expects 1 argument");
         if (args[0].is_number()) return Value(args[0].as_double());
         if (args[0].is_string()) {
-            try { return Value(std::stod(std::get<std::string>(args[0].data))); }
-            catch (...) { throw RuntimeError("to_float(): invalid float string"); }
+            double out = 0.0;
+            const ParseNumStatus st = parse_decimal_f64(std::get<std::string>(args[0].data), out);
+            if (st == ParseNumStatus::OutOfRange) {
+                throw RuntimeError("to_float(): value out of f64 range");
+            }
+            if (st != ParseNumStatus::Ok) {
+                throw RuntimeError("to_float(): invalid float string");
+            }
+            return Value(out);
         }
         throw RuntimeError("to_float() unsupported for type '" + args[0].type_name() + "'");
     });
@@ -233,7 +258,7 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         const auto& s = std::get<std::string>(args[0].data);
         const auto& delim = std::get<std::string>(args[1].data);
         if (delim.empty()) throw RuntimeError("str_split() delimiter cannot be empty");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = make_array();
         size_t start = 0;
         while (true) {
             size_t pos = s.find(delim, start);
@@ -310,7 +335,15 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
 
     def("pow", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 2 || !args[0].is_number() || !args[1].is_number()) throw RuntimeError("pow() expects 2 numeric args");
-        return Value(std::pow(args[0].as_double(), args[1].as_double()));
+        const double base = args[0].as_double();
+        const double exp = args[1].as_double();
+        if (base < 0.0 && std::isfinite(exp) && std::trunc(exp) != exp) {
+            throw RuntimeError("pow() domain error: negative base with fractional exponent");
+        }
+        if (base == 0.0 && exp < 0.0) {
+            throw RuntimeError("pow() domain error: zero cannot be raised to a negative power");
+        }
+        return Value(std::pow(base, exp));
     });
 
     def("seed_rng", [](const std::vector<Value>& args) -> Value {
@@ -342,10 +375,26 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         std::vector<int64_t> shape;
         infer_shape_first(args[0], shape);
         std::vector<double> flat;
+        std::vector<int64_t> flat_i64;
         bool all_bool = true;
-        flatten_nested_array(args[0], shape, flat, 0, all_bool);
+        bool all_int = true;
+        flatten_nested_array(args[0], shape, flat, 0, all_bool, &all_int, &flat_i64);
         DType dt = (args.size() >= 2) ? parse_opt_dtype(args, 1)
                  : ((!flat.empty() && all_bool) ? DType::Bool : DType::F64);
+        if (all_int && (dt == DType::I64 || dt == DType::U64)) {
+            auto t = Tensor::zeros(shape, dt, false);
+            for (size_t i = 0; i < flat_i64.size(); ++i) {
+                if (dt == DType::I64) {
+                    t->storage->ptr<int64_t>()[i] = flat_i64[i];
+                } else {
+                    if (flat_i64[i] < 0) {
+                        throw RuntimeError("Integer overflow/underflow for tensor dtype 'u64'");
+                    }
+                    t->storage->ptr<uint64_t>()[i] = static_cast<uint64_t>(flat_i64[i]);
+                }
+            }
+            return Value(t);
+        }
         return Value(Tensor::from_flat(shape, std::move(flat), dt));
     });
 
@@ -374,7 +423,7 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
 
     def("tensor_param", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1 || !args[0].is_tensor()) throw RuntimeError("tensor_param() expects (tensor)");
-        auto t = std::get<TensorPtr>(args[0].data)->clone();
+        auto t = std::get<TensorPtr>(args[0].data)->detach();
         t->requires_grad = true;
         return Value(t);
     });
@@ -390,7 +439,7 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
 
     def("shape", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1 || !args[0].is_tensor()) throw RuntimeError("shape() expects (tensor)");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = make_array();
         for (int64_t d : std::get<TensorPtr>(args[0].data)->shape) out->emplace_back(d);
         return Value(out);
     });
@@ -569,14 +618,26 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         if (args.empty() || args.size() > 3 || !args[0].is_string()) {
             throw RuntimeError("dataset_load_csv() expects (path, [has_header], [label_col])");
         }
-        bool has_header = (args.size() >= 2 && args[1].is_bool()) ? std::get<bool>(args[1].data) : true;
-        int64_t label_col = (args.size() >= 3 && args[2].is_int()) ? args[2].as_int() : -1;
+        bool has_header = true;
+        if (args.size() >= 2) {
+            if (!args[1].is_bool()) {
+                throw RuntimeError("dataset_load_csv(): has_header must be a bool");
+            }
+            has_header = std::get<bool>(args[1].data);
+        }
+        int64_t label_col = -1;
+        if (args.size() >= 3) {
+            if (!args[2].is_int()) {
+                throw RuntimeError("dataset_load_csv(): label_col must be an integer");
+            }
+            label_col = std::get<int64_t>(args[2].data);
+        }
         return Value(DatasetValue::load_csv(std::get<std::string>(args[0].data), has_header, label_col));
     });
 
     def("dataset_columns", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1 || !args[0].is_dataset()) throw RuntimeError("dataset_columns() expects (dataset)");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = make_array();
         for (const auto& c : std::get<DatasetPtr>(args[0].data)->columns) out->emplace_back(c);
         return Value(out);
     });
@@ -594,7 +655,7 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
             throw RuntimeError("dataset_row() expects (dataset, row_index)");
         }
         auto pair = std::get<DatasetPtr>(args[0].data)->get_row(args[1].as_int());
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = make_array();
         out->emplace_back(pair.first);
         out->emplace_back(pair.second);
         return Value(out);
@@ -611,7 +672,7 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         }
         uint64_t seed = (args.size() == 3 && args[2].is_int()) ? static_cast<uint64_t>(args[2].as_int()) : 42ULL;
         auto pair = std::get<DatasetPtr>(args[0].data)->split(args[1].as_double(), seed);
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = make_array();
         out->emplace_back(pair.first);
         out->emplace_back(pair.second);
         return Value(out);
@@ -624,9 +685,9 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         bool shuffle = (args.size() >= 3 && args[2].is_bool()) ? std::get<bool>(args[2].data) : false;
         uint64_t seed = (args.size() == 4 && args[3].is_int()) ? static_cast<uint64_t>(args[3].as_int()) : 42ULL;
         auto batches = std::get<DatasetPtr>(args[0].data)->batches(args[1].as_int(), shuffle, seed);
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = make_array();
         for (auto& b : batches) {
-            auto pair = std::make_shared<std::vector<Value>>();
+            auto pair = make_array();
             pair->emplace_back(b.first);
             pair->emplace_back(b.second);
             out->emplace_back(pair);
@@ -684,7 +745,7 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
 
     def("parameters", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1 || !args[0].is_model()) throw RuntimeError("parameters() expects (model)");
-        auto out = std::make_shared<std::vector<Value>>();
+        auto out = make_array();
         for (const auto& p : std::get<ModelPtr>(args[0].data)->parameters()) out->emplace_back(p);
         return Value(out);
     });

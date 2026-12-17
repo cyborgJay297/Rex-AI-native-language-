@@ -153,7 +153,7 @@ print(PI, name, count, nums, scores, found, missing, parsed, failed, loose, dtyp
 |---|---|---|
 | Arithmetic | `+`, `-`, `*`, `/`, `%`, unary `-` | Checked integer overflow/underflow/div-by-zero on scalars and integer tensors; `+` also concatenates strings |
 | Equality | `==`, `!=` | Cycle-safe structural equality for primitives, arrays, maps, `Option`/`Result`, and tensors (dtype + shape + logical values) |
-| Ordering | `<`, `<=`, `>`, `>=` | Numbers and strings |
+| Ordering | `<`, `<=`, `>`, `>=` | Numbers only (`i64`/`f64`; rejected on strings with `E2012`) |
 | Logical | `&&`, `||`, `!` | Boolean operators (short-circuiting for `&&`, `||`) |
 | Pipeline | `x \|> f`, `x \|> f(a, b)` | Passes `x` as the first argument to `f` |
 
@@ -393,6 +393,8 @@ set_grad_enabled(true)
 ```
 
 Also: `requires_grad(t, bool)`, `detach(t)`.
+
+> **Current autograd & rank limits:** `to_dtype`, `tensor_to_device`, and `tensor_scatter` propagate gradients to their inputs (`tensor_scatter` uses last-write-wins when indices repeat; `Tensor::clone` also preserves autograd in C++). `max_pool2d`, `avg_pool2d`, and `tensor_gather` are forward-only (no backward pass yet). `argmax(t, axis?)` returns an `i64` index tensor and currently supports 1D tensors with `axis = -1` (default) and 2D tensors with `axis = 1` or `-1` (`axis = 0` is unsupported). `sum_axis` and `batch_norm` currently operate on 1D/2D inputs (3D tensors are rejected), `t_softmax` supports 1D/2D, and `tensor_gather` / `tensor_scatter` require 2D inputs.
 
 ---
 

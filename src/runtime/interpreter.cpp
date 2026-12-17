@@ -22,9 +22,8 @@ struct ReturnSignal {
 struct BreakSignal {};
 struct ContinueSignal {};
 
-struct UserThrowSignal {
-    std::string message;
-    SourceSpan span;
+struct UserThrowSignal : public RuntimeError {
+    UserThrowSignal(std::string msg, SourceSpan sp) : RuntimeError(std::move(msg), std::move(sp)) {}
 };
 
 void normalize_function_binding(Value& value, Environment* owner) {
@@ -108,8 +107,13 @@ void Interpreter::register_builtins() {
 
 void Interpreter::execute(const Program& program) {
     GcExecGuard gc_guard;
-    for (const auto& stmt : program.statements) {
-        exec_stmt(stmt.get(), globals_);
+    try {
+        for (const auto& stmt : program.statements) {
+            exec_stmt(stmt.get(), globals_);
+        }
+    } catch (const UserThrowSignal& u) {
+        out_.flush();
+        throw RuntimeError(u.what(), u.span);
     }
 }
 
@@ -126,6 +130,7 @@ void Interpreter::execute_graph(const ModuleGraph& graph) {
         }
     } cleanup{module_envs};
 
+    try {
     for (const ModuleUnit* unit : graph.topo_order) {
         auto mod_env = std::make_shared<Environment>(globals_);
         module_envs[unit] = mod_env;
@@ -140,7 +145,7 @@ void Interpreter::execute_graph(const ModuleGraph& graph) {
                     if (dep_env_it != module_envs.end()) {
                         const auto& dep_bindings = dep_env_it->second->bindings();
                         if (imp->alias) {
-                            auto ns = std::make_shared<ModuleNamespace>();
+                            auto ns = make_module();
                             ns->name = *imp->alias;
                             for (const auto& exp_name : module_own_names[dep]) {
                                 auto b_it = dep_bindings.find(exp_name);
@@ -176,6 +181,10 @@ void Interpreter::execute_graph(const ModuleGraph& graph) {
             else if (auto* s = dynamic_cast<const DatasetDecl*>(stmt.get())) own_names.push_back(s->name);
             exec_stmt(stmt.get(), mod_env);
         }
+    }
+    } catch (const UserThrowSignal& u) {
+        out_.flush();
+        throw RuntimeError(u.what(), u.span);
     }
 }
 
@@ -299,7 +308,7 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
             exec_block(s->try_block.get(), env);
         } catch (const UserThrowSignal& u) {
             auto catch_env = std::make_shared<Environment>(env);
-            catch_env->define(s->err_var, Value(u.message), false);
+            catch_env->define(s->err_var, Value(std::string(u.what())), false);
             for (const auto& cs : s->catch_block->statements) {
                 exec_stmt(cs.get(), catch_env);
             }
@@ -318,9 +327,14 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
         if (s->value) v = eval_expr(s->value.get(), env);
         throw ReturnSignal{std::move(v)};
     } else if (auto* s = dynamic_cast<const PrintStmt*>(stmt)) {
-        for (size_t i = 0; i < s->args.size(); ++i) {
+        std::vector<std::string> parts;
+        parts.reserve(s->args.size());
+        for (const auto& arg : s->args) {
+            parts.push_back(eval_expr(arg.get(), env).to_string());
+        }
+        for (size_t i = 0; i < parts.size(); ++i) {
             if (i > 0) out_ << " ";
-            out_ << eval_expr(s->args[i].get(), env).to_string();
+            out_ << parts[i];
         }
         out_ << "\n";
     } else if (auto* s = dynamic_cast<const ExprStmt*>(stmt)) {
@@ -334,7 +348,7 @@ void Interpreter::exec_stmt(const Stmt* stmt, std::shared_ptr<Environment> env) 
     } else if (dynamic_cast<const StructDecl*>(stmt)) {
         // Struct layout verified during semantic analysis
     } else if (auto* en = dynamic_cast<const EnumDecl*>(stmt)) {
-        auto ns = std::make_shared<ModuleNamespace>();
+        auto ns = make_module();
         ns->name = en->name;
         for (size_t i = 0; i < en->variants.size(); ++i) {
             ns->exports[en->variants[i]] = Value(EnumValue{en->name, en->variants[i], static_cast<int64_t>(i)});
@@ -464,14 +478,14 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
         return env->get(e->name, e->span);
     }
     if (auto* e = dynamic_cast<const MapLitExpr*>(expr)) {
-        auto mp = std::make_shared<std::map<std::string, Value>>();
+        auto mp = make_map();
         for (const auto& kv : e->entries) {
             (*mp)[kv.key] = eval_expr(kv.value.get(), env);
         }
         return Value(mp);
     }
     if (auto* e = dynamic_cast<const ArrayLitExpr*>(expr)) {
-        auto vec = std::make_shared<std::vector<Value>>();
+        auto vec = make_array();
         vec->reserve(e->elements.size());
         for (const auto& el : e->elements) {
             vec->push_back(eval_expr(el.get(), env));
@@ -479,7 +493,7 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
         return Value(vec);
     }
     if (auto* e = dynamic_cast<const StructInitExpr*>(expr)) {
-        auto st = std::make_shared<StructInstance>();
+        auto st = make_struct();
         st->type_name = e->struct_name;
         for (const auto& f : e->fields) {
             st->fields[f.name] = eval_expr(f.value.get(), env);
@@ -587,19 +601,27 @@ Value Interpreter::eval_expr(const Expr* expr, std::shared_ptr<Environment> env)
 
         // Tensor arithmetic (+, -, *, /) including tensor-scalar broadcasting
         if (l.is_tensor() || r.is_tensor()) {
-            TensorPtr lt = l.is_tensor() ? std::get<TensorPtr>(l.data)
-                         : (l.is_number() ? Tensor::full({}, l.as_double(), DType::F64, false) : nullptr);
-            TensorPtr rt = r.is_tensor() ? std::get<TensorPtr>(r.data)
-                         : (r.is_number() ? Tensor::full({}, r.as_double(), DType::F64, false) : nullptr);
-            if (lt && rt) {
-                try {
+            auto scalar_for = [](const Value& v, DType peer_dt) -> TensorPtr {
+                if (!v.is_number()) return nullptr;
+                if (v.is_int() && !dtype_is_float(peer_dt)) {
+                    DType target = (peer_dt == DType::Bool) ? DType::I64 : peer_dt;
+                    return Tensor::full_i64({}, std::get<int64_t>(v.data), target);
+                }
+                return Tensor::full({}, v.as_double(), DType::F64, false);
+            };
+            try {
+                TensorPtr lt = l.is_tensor() ? std::get<TensorPtr>(l.data)
+                             : scalar_for(l, std::get<TensorPtr>(r.data)->dtype);
+                TensorPtr rt = r.is_tensor() ? std::get<TensorPtr>(r.data)
+                             : scalar_for(r, std::get<TensorPtr>(l.data)->dtype);
+                if (lt && rt) {
                     if (e->op == "+") return Value(tensor_add(lt, rt));
                     if (e->op == "-") return Value(tensor_sub(lt, rt));
                     if (e->op == "*") return Value(tensor_mul(lt, rt));
                     if (e->op == "/") return Value(tensor_div(lt, rt));
-                } catch (const std::exception& err) {
-                    throw RuntimeError(err.what(), e->span);
                 }
+            } catch (const std::exception& err) {
+                throw RuntimeError(err.what(), e->span);
             }
         }
 

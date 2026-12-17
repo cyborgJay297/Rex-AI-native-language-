@@ -1,4 +1,5 @@
 #include "runtime/json.hpp"
+#include "runtime/int_math.hpp"
 
 #include <cctype>
 #include <cmath>
@@ -154,6 +155,11 @@ private:
                     default: throw std::runtime_error("JSON parse error: invalid escape sequence");
                 }
             } else {
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    const size_t bad_pos = pos_ > 0 ? pos_ - 1 : 0;
+                    throw std::runtime_error("JSON parse error: unescaped control character in string at position " +
+                                             std::to_string(bad_pos));
+                }
                 out.push_back(c);
             }
         }
@@ -168,6 +174,9 @@ private:
         while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
         if (pos_ == int_start) {
             throw std::runtime_error("JSON parse error: invalid number at position " + std::to_string(start));
+        }
+        if (pos_ - int_start > 1 && src_[int_start] == '0') {
+            throw std::runtime_error("JSON parse error: leading zeros are not allowed at position " + std::to_string(start));
         }
         if (pos_ < src_.size() && src_[pos_] == '.') {
             is_float = true;
@@ -190,17 +199,15 @@ private:
         }
         std::string num_str = src_.substr(start, pos_ - start);
         auto parse_double_checked = [&]() -> JsonValue {
-            try {
-                double d = std::stod(num_str);
-                if (!std::isfinite(d)) {
-                    throw std::runtime_error("JSON parse error: number out of range at position " + std::to_string(start));
-                }
-                return JsonValue(d);
-            } catch (const std::out_of_range&) {
+            double d = 0.0;
+            const ParseNumStatus st = parse_decimal_f64(num_str, d);
+            if (st == ParseNumStatus::OutOfRange) {
                 throw std::runtime_error("JSON parse error: number out of range at position " + std::to_string(start));
-            } catch (const std::invalid_argument&) {
+            }
+            if (st != ParseNumStatus::Ok) {
                 throw std::runtime_error("JSON parse error: invalid number at position " + std::to_string(start));
             }
+            return JsonValue(d);
         };
         if (is_float) return parse_double_checked();
         try {

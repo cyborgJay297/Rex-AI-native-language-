@@ -57,26 +57,40 @@ std::string mutate_bytes(std::mt19937_64& rng, const std::vector<std::string>& s
 int main(int argc, char** argv) {
     constexpr std::uint64_t iters = 2000;
     std::optional<std::chrono::seconds> duration;
-    if (argc == 3 && std::string_view(argv[1]) == "--duration-seconds") {
-        const std::string_view value(argv[2]);
-        int seconds = 0;
-        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), seconds);
-        if (error != std::errc{} || end != value.data() + value.size() ||
-            seconds < 5 || seconds > 3600) {
-            std::cerr << "Usage: rex_fuzz [--duration-seconds N], where N is between 5 and 3600.\n";
-            return 2;
-        }
-        duration = std::chrono::seconds(seconds);
-    } else if (argc != 1) {
-        std::cerr << "Usage: rex_fuzz [--duration-seconds N], where N is between 5 and 3600.\n";
+    std::uint64_t seed = 0x524558343030ULL; // Default deterministic seed "REX400"
+    auto usage = []() {
+        std::cerr << "Usage: rex_fuzz [--duration-seconds N] [--seed U64], where N is between 5 and 3600.\n";
         return 2;
+    };
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--duration-seconds" && i + 1 < argc) {
+            const std::string_view value(argv[++i]);
+            int seconds = 0;
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), seconds);
+            if (error != std::errc{} || end != value.data() + value.size() ||
+                seconds < 5 || seconds > 3600) {
+                return usage();
+            }
+            duration = std::chrono::seconds(seconds);
+        } else if (arg == "--seed" && i + 1 < argc) {
+            const std::string_view value(argv[++i]);
+            std::uint64_t parsed = 0;
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (value.empty() || error != std::errc{} || end != value.data() + value.size()) {
+                return usage();
+            }
+            seed = parsed;
+        } else {
+            return usage();
+        }
     }
 
-    std::mt19937_64 rng(0x524558343030ULL); // Deterministic seed "REX400"
+    std::mt19937_64 rng(seed);
     using Clock = std::chrono::steady_clock;
     const auto phase_deadline = [&]() -> std::optional<Clock::time_point> {
         if (!duration) return std::nullopt;
-        return Clock::now() + *duration / 6;
+        return Clock::now() + std::chrono::duration_cast<std::chrono::milliseconds>(*duration) / 6;
     };
     const auto before_deadline = [](const std::optional<Clock::time_point>& deadline) {
         return !deadline || Clock::now() < *deadline;
@@ -173,18 +187,51 @@ int main(int argc, char** argv) {
         ++completed[2];
     }
 
-    // 4. Fuzz REXC & REXM binary loaders
+    // 4. Fuzz REXC & REXM binary loaders (using checksum-valid v3/v2 seeds + patched checksums)
     fs::path tmp = fs::temp_directory_path() / "rex_fuzz_tmp";
     fs::create_directories(tmp);
     fs::path rexc_f = tmp / "fuzz.rexc";
     fs::path rexm_f = tmp / "fuzz.rexm";
-    std::vector<std::string> bin_seeds = {
-        std::string("REXC\x04\x00\x00\x00", 8) + std::string(32, '\x00'),
-        std::string("REXM\x02\x00\x00\x00", 8) + std::string(32, '\x01')
+    auto fnv1a_64 = [](const char* data, size_t len) -> std::uint64_t {
+        std::uint64_t h = 14695981039346656037ULL;
+        for (size_t k = 0; k < len; ++k) {
+            h ^= static_cast<unsigned char>(data[k]);
+            h *= 1099511628211ULL;
+        }
+        return h;
     };
+    rex::BytecodeProgram seed_prog;
+    seed_prog.version = 3;
+    const uint32_t c0 = seed_prog.add_const_int(42);
+    const uint32_t c1 = seed_prog.add_const_str("hi");
+    const uint32_t n0 = seed_prog.add_name("x");
+    seed_prog.code.push_back({rex::OpCode::LOAD_CONST, c0, 0, 1});
+    seed_prog.code.push_back({rex::OpCode::DEFINE_VAR, n0, 0, 1});
+    seed_prog.code.push_back({rex::OpCode::LOAD_CONST, c1, 0, 2});
+    seed_prog.code.push_back({rex::OpCode::HALT, 0, 0, 2});
+    const auto seed_rexc_bytes = rex::serialize_rexc(seed_prog);
+    const std::string seed_rexc(reinterpret_cast<const char*>(seed_rexc_bytes.data()), seed_rexc_bytes.size());
+    std::string seed_rexm = std::string("REXM\x02\x00\x00\x00", 8) + std::string(32, '\x01');
+    try {
+        auto m = rex::ModelValue::create("s", {rex::Layer::make_linear(2, 1), rex::Layer::make_activation(rex::LayerKind::ReLU)});
+        rex::save_model_binary(m, rexm_f.string());
+        std::ifstream mf(rexm_f, std::ios::binary);
+        std::string loaded_m((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        if (!loaded_m.empty()) seed_rexm = std::move(loaded_m);
+    } catch (...) {}
+    std::vector<std::string> bin_seeds = {seed_rexc, seed_rexm};
     const auto binary_deadline = phase_deadline();
     for (std::uint64_t i = 0; should_continue(i, binary_deadline); ++i) {
-        std::string b1 = mutate_bytes(rng, bin_seeds, 128);
+        std::string b1 = ((i & 1u) != 0) ? mutate_bytes(rng, {seed_rexc}, 256) : mutate_bytes(rng, bin_seeds, 256);
+        // On half of rounds with valid REXC magic and length >= 16, refresh the FNV-1a
+        // trailer so mutations reach deeper bytecode deserialization paths.
+        if ((i & 1u) != 0 && b1.size() >= 16 && b1.compare(0, 4, "REXC") == 0) {
+            const size_t payload_len = b1.size() - 8;
+            const std::uint64_t cs = fnv1a_64(b1.data(), payload_len);
+            for (size_t k = 0; k < 8; ++k) {
+                b1[payload_len + k] = static_cast<char>((cs >> (k * 8)) & 0xFFu);
+            }
+        }
         {
             std::ofstream f(rexc_f, std::ios::binary);
             f.write(b1.data(), static_cast<std::streamsize>(b1.size()));
@@ -194,7 +241,7 @@ int main(int argc, char** argv) {
             (void)p;
         } catch (...) {}
 
-        std::string b2 = mutate_bytes(rng, bin_seeds, 128);
+        std::string b2 = mutate_bytes(rng, bin_seeds, 512);
         {
             std::ofstream f(rexm_f, std::ios::binary);
             f.write(b2.data(), static_cast<std::streamsize>(b2.size()));
@@ -301,7 +348,7 @@ int main(int argc, char** argv) {
               << ", bytecode " << completed[2]
               << ", binary loaders " << completed[3]
               << ", manifest " << completed[4]
-              << ", ONNX/data " << completed[5] << ")";
+              << ", ONNX/data " << completed[5] << ", seed=" << seed << ")";
     if (duration) std::cout << " within a " << duration->count() << "-second budget";
     std::cout << ".\n";
     return 0;

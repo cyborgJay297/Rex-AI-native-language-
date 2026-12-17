@@ -1,5 +1,6 @@
 #include "frontend/sema.hpp"
 
+#include <algorithm>
 #include <unordered_set>
 
 namespace rex {
@@ -707,14 +708,24 @@ TypePtr SemanticAnalyzer::check_expr(const Expr* expr, std::shared_ptr<SemaScope
             return Type::make(TypeKind::Unknown);
         }
         const auto& st_ty = it->second;
+        std::unordered_set<std::string> provided;
         for (const auto& f : e->fields) {
             TypePtr val_ty = check_expr(f.value.get(), scope);
+            provided.insert(f.name);
             auto fit = st_ty->fields.find(f.name);
             if (fit == st_ty->fields.end()) {
                 diags_.error("E2017", "Struct '" + e->struct_name + "' has no field '" + f.name + "'", e->span);
             } else if (!is_assignable(fit->second, val_ty)) {
                 diags_.error("E2010", "Field '" + f.name + "' expected '" + fit->second->to_string() + "', got '" + val_ty->to_string() + "'", e->span);
             }
+        }
+        std::vector<std::string> missing;
+        for (const auto& [fname, _] : st_ty->fields) {
+            if (!provided.count(fname)) missing.push_back(fname);
+        }
+        std::sort(missing.begin(), missing.end());
+        for (const auto& fname : missing) {
+            diags_.error("E2017", "Struct '" + e->struct_name + "' literal is missing field '" + fname + "'", e->span);
         }
         return st_ty;
     }

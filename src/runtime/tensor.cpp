@@ -389,6 +389,128 @@ TensorPtr Tensor::full(const std::vector<int64_t>& shape, double val, DType dt, 
     return t;
 }
 
+namespace {
+template <typename IntT>
+IntT checked_i64_to_int(int64_t v, DType dt) {
+    if constexpr (std::is_signed_v<IntT>) {
+        if (v < static_cast<int64_t>(std::numeric_limits<IntT>::min()) ||
+            v > static_cast<int64_t>(std::numeric_limits<IntT>::max())) {
+            throw std::runtime_error("Integer overflow/underflow for tensor dtype '" + std::string(dtype_name(dt)) + "'");
+        }
+        return static_cast<IntT>(v);
+    } else {
+        if (v < 0 || static_cast<uint64_t>(v) > static_cast<uint64_t>(std::numeric_limits<IntT>::max())) {
+            throw std::runtime_error("Integer overflow/underflow for tensor dtype '" + std::string(dtype_name(dt)) + "'");
+        }
+        return static_cast<IntT>(v);
+    }
+}
+
+void write_i64_elem(TensorBuffer& buf, size_t idx, int64_t val) {
+    switch (buf.dtype) {
+        case DType::Bool: buf.ptr<uint8_t>()[idx] = (val != 0) ? 1 : 0; break;
+        case DType::I8: buf.ptr<int8_t>()[idx] = checked_i64_to_int<int8_t>(val, buf.dtype); break;
+        case DType::U8: buf.ptr<uint8_t>()[idx] = checked_i64_to_int<uint8_t>(val, buf.dtype); break;
+        case DType::I16: buf.ptr<int16_t>()[idx] = checked_i64_to_int<int16_t>(val, buf.dtype); break;
+        case DType::U16: buf.ptr<uint16_t>()[idx] = checked_i64_to_int<uint16_t>(val, buf.dtype); break;
+        case DType::I32: buf.ptr<int32_t>()[idx] = checked_i64_to_int<int32_t>(val, buf.dtype); break;
+        case DType::U32: buf.ptr<uint32_t>()[idx] = checked_i64_to_int<uint32_t>(val, buf.dtype); break;
+        case DType::I64: buf.ptr<int64_t>()[idx] = val; break;
+        case DType::U64: buf.ptr<uint64_t>()[idx] = checked_i64_to_int<uint64_t>(val, buf.dtype); break;
+        default: buf.set(idx, static_cast<double>(val)); break;
+    }
+}
+
+int64_t read_i64_elem(const TensorBuffer& buf, size_t idx) {
+    switch (buf.dtype) {
+        case DType::Bool: return buf.ptr<uint8_t>()[idx] ? 1 : 0;
+        case DType::I8: return buf.ptr<int8_t>()[idx];
+        case DType::U8: return buf.ptr<uint8_t>()[idx];
+        case DType::I16: return buf.ptr<int16_t>()[idx];
+        case DType::U16: return buf.ptr<uint16_t>()[idx];
+        case DType::I32: return buf.ptr<int32_t>()[idx];
+        case DType::U32: return static_cast<int64_t>(buf.ptr<uint32_t>()[idx]);
+        case DType::I64: return buf.ptr<int64_t>()[idx];
+        case DType::U64: {
+            uint64_t u = buf.ptr<uint64_t>()[idx];
+            if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw std::runtime_error("Integer overflow/underflow for tensor dtype 'i64'");
+            }
+            return static_cast<int64_t>(u);
+        }
+        default: return static_cast<int64_t>(buf.get(idx));
+    }
+}
+
+uint64_t read_u64_elem(const TensorBuffer& buf, size_t idx) {
+    int64_t v = (buf.dtype == DType::U64) ? 0 : read_i64_elem(buf, idx);
+    if (buf.dtype == DType::U64) return buf.ptr<uint64_t>()[idx];
+    if (v < 0) throw std::runtime_error("Integer overflow/underflow for tensor dtype 'u64'");
+    return static_cast<uint64_t>(v);
+}
+
+enum class IntBinOp { Add, Sub, Mul, Div };
+
+TensorPtr int_binary_op(const TensorPtr& a_in, const TensorPtr& b_in, IntBinOp op) {
+    if (a_in->device != b_in->device) {
+        throw std::runtime_error("Tensors must reside on the same device (" +
+                                 a_in->device.to_string() + " vs " + b_in->device.to_string() + ")");
+    }
+    auto a = a_in->contiguous();
+    auto b = b_in->contiguous();
+    auto out_shape = broadcast_shapes(a->shape, b->shape);
+    DType out_dt = promote_dtype(a->dtype, b->dtype);
+    auto out = make_cpu_tensor(out_shape, out_dt, false);
+    const size_t n = out->numel();
+    for (size_t i = 0; i < n; ++i) {
+        size_t ia = broadcast_flat_index(i, out_shape, out->strides, a);
+        size_t ib = broadcast_flat_index(i, out_shape, out->strides, b);
+        if (out_dt == DType::U64) {
+            uint64_t lhs = read_u64_elem(*a->storage, ia);
+            uint64_t rhs = read_u64_elem(*b->storage, ib);
+            uint64_t res = 0;
+            bool ok = true;
+            switch (op) {
+                case IntBinOp::Add: ok = checked_u64_add(lhs, rhs, res); break;
+                case IntBinOp::Sub: ok = checked_u64_sub(lhs, rhs, res); break;
+                case IntBinOp::Mul: ok = checked_u64_mul(lhs, rhs, res); break;
+                case IntBinOp::Div:
+                    if (rhs == 0) throw std::runtime_error("Division by zero in tensor division");
+                    res = lhs / rhs;
+                    break;
+            }
+            if (!ok) throw std::runtime_error("Integer overflow/underflow for tensor dtype 'u64'");
+            out->storage->ptr<uint64_t>()[i] = res;
+        } else {
+            int64_t lhs = read_i64_elem(*a->storage, ia);
+            int64_t rhs = read_i64_elem(*b->storage, ib);
+            int64_t res = 0;
+            bool ok = true;
+            switch (op) {
+                case IntBinOp::Add: ok = checked_i64_add(lhs, rhs, res); break;
+                case IntBinOp::Sub: ok = checked_i64_sub(lhs, rhs, res); break;
+                case IntBinOp::Mul: ok = checked_i64_mul(lhs, rhs, res); break;
+                case IntBinOp::Div:
+                    if (rhs == 0) throw std::runtime_error("Division by zero in tensor division");
+                    ok = checked_i64_div(lhs, rhs, res);
+                    break;
+            }
+            if (!ok) throw std::runtime_error("Integer overflow/underflow for tensor dtype '" + std::string(dtype_name(out_dt)) + "'");
+            write_i64_elem(*out->storage, i, res);
+        }
+    }
+    return out;
+}
+} // namespace
+
+TensorPtr Tensor::full_i64(const std::vector<int64_t>& shape, int64_t val, DType dt) {
+    auto t = make_cpu_tensor(shape, dt, false);
+    for (size_t i = 0; i < t->numel(); ++i) {
+        write_i64_elem(*t->storage, i, val);
+    }
+    return t;
+}
+
 TensorPtr Tensor::from_flat(const std::vector<int64_t>& shape, const std::vector<double>& data, DType dt, bool req_grad) {
     size_t n = compute_numel_checked(shape);
     if (data.size() != n) {
@@ -474,8 +596,18 @@ TensorPtr Tensor::contiguous() const {
         return std::const_pointer_cast<Tensor>(shared_from_this());
     }
     auto out = make_cpu_tensor(shape, dtype, requires_grad);
-    for (size_t i = 0; i < numel_cached; ++i) {
-        out->storage->set(i, get_flat(i));
+    if (dtype == DType::I64) {
+        for (size_t i = 0; i < numel_cached; ++i) {
+            out->storage->ptr<int64_t>()[i] = storage->ptr<int64_t>()[logical_to_physical(i)];
+        }
+    } else if (dtype == DType::U64) {
+        for (size_t i = 0; i < numel_cached; ++i) {
+            out->storage->ptr<uint64_t>()[i] = storage->ptr<uint64_t>()[logical_to_physical(i)];
+        }
+    } else {
+        for (size_t i = 0; i < numel_cached; ++i) {
+            out->storage->set(i, get_flat(i));
+        }
     }
     if (out->grad_storage && grad_storage) {
         for (size_t i = 0; i < numel_cached; ++i) {
@@ -600,17 +732,29 @@ TensorPtr Tensor::grad_tensor() const {
 TensorPtr Tensor::detach() const {
     auto c = contiguous();
     auto out = make_cpu_tensor(shape, dtype, false);
-    for (size_t i = 0; i < numel_cached; ++i) {
-        out->storage->set(i, c->storage->get(i));
+    if (c->storage && !c->storage->raw.empty()) {
+        std::memcpy(out->storage->raw.data(), c->storage->raw.data(), out->storage->bytes());
     }
     return out;
 }
 
 TensorPtr Tensor::clone() const {
     auto c = contiguous();
-    auto out = make_cpu_tensor(shape, dtype, requires_grad);
-    for (size_t i = 0; i < numel_cached; ++i) {
-        out->storage->set(i, c->storage->get(i));
+    bool rg = requires_grad && dtype_is_float(dtype);
+    auto out = make_cpu_tensor(shape, dtype, rg);
+    if (c->storage && !c->storage->raw.empty()) {
+        std::memcpy(out->storage->raw.data(), c->storage->raw.data(), out->storage->bytes());
+    }
+    if (rg && rex_grad_enabled()) {
+        auto node = std::make_shared<GradNode>();
+        node->inputs = {c};
+        node->backward_fn = [c](const TensorPtr& g) {
+            c->ensure_grad();
+            for (size_t i = 0; i < g->numel(); ++i) {
+                c->grad_add_flat(i, g->get_flat(i));
+            }
+        };
+        out->grad_node = std::move(node);
     }
     return out;
 }
@@ -619,8 +763,25 @@ TensorPtr Tensor::to_dtype(DType target) const {
     auto c = contiguous();
     bool rg = requires_grad && dtype_is_float(target);
     auto out = make_cpu_tensor(shape, target, rg);
-    for (size_t i = 0; i < numel_cached; ++i) {
-        out->storage->set(i, c->storage->get(i));
+    if (dtype == target) {
+        if (c->storage && !c->storage->raw.empty()) {
+            std::memcpy(out->storage->raw.data(), c->storage->raw.data(), out->storage->bytes());
+        }
+    } else {
+        for (size_t i = 0; i < numel_cached; ++i) {
+            out->storage->set(i, c->storage->get(i));
+        }
+    }
+    if (rg && rex_grad_enabled()) {
+        auto node = std::make_shared<GradNode>();
+        node->inputs = {c};
+        node->backward_fn = [c](const TensorPtr& g) {
+            c->ensure_grad();
+            for (size_t i = 0; i < g->numel(); ++i) {
+                c->grad_add_flat(i, g->get_flat(i));
+            }
+        };
+        out->grad_node = std::move(node);
     }
     return out;
 }
@@ -629,6 +790,21 @@ TensorPtr Tensor::to_device(const DeviceSpec& dev) const {
     if (dev == device) {
         return std::const_pointer_cast<Tensor>(shared_from_this());
     }
+    auto attach_device_grad = [&](const TensorPtr& out) {
+        if (out->requires_grad && rex_grad_enabled()) {
+            auto self = std::const_pointer_cast<Tensor>(shared_from_this());
+            auto node = std::make_shared<GradNode>();
+            node->inputs = {self};
+            node->backward_fn = [self](const TensorPtr& g) {
+                auto gc = (g->device.backend == BackendKind::CPU) ? g : g->to_device(DeviceSpec{BackendKind::CPU, 0});
+                self->ensure_grad();
+                for (size_t i = 0; i < gc->numel(); ++i) {
+                    self->grad_add_flat(i, gc->get_flat(i));
+                }
+            };
+            out->grad_node = std::move(node);
+        }
+    };
     if (dev.backend == BackendKind::CPU) {
         auto out = make_cpu_tensor(shape, dtype, requires_grad);
         if (device.backend != BackendKind::CPU && gpu_buf) {
@@ -640,6 +816,7 @@ TensorPtr Tensor::to_device(const DeviceSpec& dev) const {
                 for (size_t i = 0; i < numel_cached; ++i) out->storage->set(i, static_cast<double>(tmp[i]));
             }
         }
+        attach_device_grad(out);
         return out;
     }
 
@@ -659,7 +836,8 @@ TensorPtr Tensor::to_device(const DeviceSpec& dev) const {
     out->dtype = DType::F32;
     out->device = dev;
     out->gpu_buf = std::move(gbuf);
-    out->requires_grad = requires_grad;
+    out->requires_grad = requires_grad && dtype_is_float(dtype);
+    attach_device_grad(out);
     return out;
 }
 
@@ -678,7 +856,13 @@ std::string Tensor::to_string() const {
     if (numel_cached > 1) oss << "[";
     for (size_t i = 0; i < limit; ++i) {
         if (i > 0) oss << ", ";
-        oss << get_flat(i);
+        if (dtype == DType::I64) {
+            oss << storage->ptr<int64_t>()[logical_to_physical(i)];
+        } else if (dtype == DType::U64) {
+            oss << storage->ptr<uint64_t>()[logical_to_physical(i)];
+        } else {
+            oss << get_flat(i);
+        }
     }
     if (numel_cached > limit) oss << ", ...";
     if (numel_cached > 1) oss << "]";
@@ -756,6 +940,10 @@ TensorPtr tensor_add(const TensorPtr& a, const TensorPtr& b) {
             return out;
         }
     }
+    if (a->device.backend == BackendKind::CPU && b->device.backend == BackendKind::CPU &&
+        !dtype_is_float(a->dtype) && !dtype_is_float(b->dtype)) {
+        return int_binary_op(a, b, IntBinOp::Add);
+    }
     return binary_op(a, b,
         [](double x, double y) { return x + y; },
         [](double, double) { return 1.0; },
@@ -763,6 +951,10 @@ TensorPtr tensor_add(const TensorPtr& a, const TensorPtr& b) {
 }
 
 TensorPtr tensor_sub(const TensorPtr& a, const TensorPtr& b) {
+    if (a->device.backend == BackendKind::CPU && b->device.backend == BackendKind::CPU &&
+        !dtype_is_float(a->dtype) && !dtype_is_float(b->dtype)) {
+        return int_binary_op(a, b, IntBinOp::Sub);
+    }
     return binary_op(a, b,
         [](double x, double y) { return x - y; },
         [](double, double) { return 1.0; },
@@ -796,6 +988,10 @@ TensorPtr tensor_mul(const TensorPtr& a, const TensorPtr& b) {
             return out;
         }
     }
+    if (a->device.backend == BackendKind::CPU && b->device.backend == BackendKind::CPU &&
+        !dtype_is_float(a->dtype) && !dtype_is_float(b->dtype)) {
+        return int_binary_op(a, b, IntBinOp::Mul);
+    }
     return binary_op(a, b,
         [](double x, double y) { return x * y; },
         [](double, double y) { return y; },
@@ -803,6 +999,10 @@ TensorPtr tensor_mul(const TensorPtr& a, const TensorPtr& b) {
 }
 
 TensorPtr tensor_div(const TensorPtr& a, const TensorPtr& b) {
+    if (a->device.backend == BackendKind::CPU && b->device.backend == BackendKind::CPU &&
+        !dtype_is_float(a->dtype) && !dtype_is_float(b->dtype)) {
+        return int_binary_op(a, b, IntBinOp::Div);
+    }
     return binary_op(a, b,
         [](double x, double y) {
             if (y == 0.0) throw std::runtime_error("Division by zero in tensor division");

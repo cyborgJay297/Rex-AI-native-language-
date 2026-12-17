@@ -344,6 +344,23 @@ Token Lexer::scan_string() {
                                                   std::to_string(digits) + " hex digits",
                                      make_span(line_, col_ - 2, 2));
                     } else {
+                        if (esc == 'u' && cp >= 0xD800 && cp <= 0xDBFF &&
+                            peek() == '\\' && peek(1) == 'u') {
+                            uint32_t lo = 0;
+                            bool lo_ok = true;
+                            for (int i = 0; i < 4; ++i) {
+                                char h = peek(2 + i);
+                                if (!std::isxdigit(static_cast<unsigned char>(h))) { lo_ok = false; break; }
+                                lo = lo * 16 + static_cast<uint32_t>(std::isdigit(static_cast<unsigned char>(h))
+                                                                        ? h - '0'
+                                                                        : (std::tolower(static_cast<unsigned char>(h)) - 'a' + 10));
+                            }
+                            if (lo_ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                for (int i = 0; i < 6; ++i) advance();
+                                raw_len += 6;
+                                cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                            }
+                        }
                         append_utf8(value, cp);
                     }
                     break;

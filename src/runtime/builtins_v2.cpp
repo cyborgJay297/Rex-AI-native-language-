@@ -47,11 +47,11 @@ Value json_to_value(const JsonValue& j) {
     if (j.is_double()) return Value(std::get<double>(j.data));
     if (j.is_string()) return Value(std::get<std::string>(j.data));
     if (j.is_array()) {
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = make_array();
         for (const auto& el : std::get<JsonArray>(j.data)) arr->push_back(json_to_value(el));
         return Value(arr);
     }
-    auto mp = std::make_shared<std::map<std::string, Value>>();
+    auto mp = make_map();
     for (const auto& [k, v] : std::get<JsonObject>(j.data)) {
         (*mp)[k] = json_to_value(v);
     }
@@ -146,11 +146,11 @@ std::map<std::string, std::string> map_to_headers(const Value& v) {
 }
 
 Value http_response_to_map(const HttpResponse& resp) {
-    auto mp = std::make_shared<std::map<std::string, Value>>();
+    auto mp = make_map();
     (*mp)["status"] = Value(static_cast<int64_t>(resp.status));
     (*mp)["body"] = Value(resp.body);
     (*mp)["final_url"] = Value(resp.final_url);
-    auto hdrs = std::make_shared<std::map<std::string, Value>>();
+    auto hdrs = make_map();
     for (const auto& [k, v] : resp.headers) (*hdrs)[k] = Value(v);
     (*mp)["headers"] = Value(hdrs);
     return Value(mp);
@@ -186,7 +186,7 @@ void register_v2_builtins(const std::shared_ptr<Environment>& env) {
     });
 
     def("runtime_memory_stats", [](const std::vector<Value>&) -> Value {
-        auto mp = std::make_shared<std::map<std::string, Value>>();
+        auto mp = make_map();
         (*mp)["live_tensor_bytes"] = Value(static_cast<int64_t>(rex_live_tensor_bytes()));
         (*mp)["peak_tensor_bytes"] = Value(static_cast<int64_t>(rex_peak_tensor_bytes()));
         auto gstats = GpuRuntime::instance().memory_stats();
@@ -333,9 +333,9 @@ void register_v2_builtins(const std::shared_ptr<Environment>& env) {
 
     // --- GPU Discovery & Explicit Placement ---
     def("gpu_devices", [](const std::vector<Value>&) -> Value {
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = make_array();
         for (const auto& d : GpuRuntime::instance().discover_devices()) {
-            auto mp = std::make_shared<std::map<std::string, Value>>();
+            auto mp = make_map();
             (*mp)["backend"] = Value(backend_name(d.backend));
             (*mp)["device_id"] = Value(static_cast<int64_t>(d.device_id));
             (*mp)["name"] = Value(d.name);
@@ -358,7 +358,7 @@ void register_v2_builtins(const std::shared_ptr<Environment>& env) {
 
     def("gpu_memory_info", [](const std::vector<Value>&) -> Value {
         auto st = GpuRuntime::instance().memory_stats();
-        auto mp = std::make_shared<std::map<std::string, Value>>();
+        auto mp = make_map();
         (*mp)["allocated_bytes"] = Value(static_cast<int64_t>(st.allocated_bytes));
         (*mp)["peak_bytes"] = Value(static_cast<int64_t>(st.peak_bytes));
         (*mp)["active_allocations"] = Value(static_cast<int64_t>(st.active_allocations));
@@ -507,7 +507,7 @@ void register_v2_builtins(const std::shared_ptr<Environment>& env) {
         uint64_t seed = args.size() == 4 ? static_cast<uint64_t>(to_int(args[3], "dataset_split3")) : 42ULL;
         auto [tr, va, te] = std::get<DatasetPtr>(args[0].data)->split3(
             to_double(args[1], "dataset_split3"), to_double(args[2], "dataset_split3"), seed);
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = make_array();
         arr->push_back(Value(tr));
         arr->push_back(Value(va));
         arr->push_back(Value(te));
@@ -543,7 +543,7 @@ void register_v2_builtins(const std::shared_ptr<Environment>& env) {
     def("stream_next", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1 || !args[0].is_dataset_stream()) throw RuntimeError("stream_next(stream)");
         auto [x, y] = std::get<DatasetStreamPtr>(args[0].data)->next_batch();
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = make_array();
         arr->push_back(Value(x));
         arr->push_back(Value(y));
         return Value(arr);
@@ -571,7 +571,7 @@ void register_v2_builtins(const std::shared_ptr<Environment>& env) {
     });
     def("map_keys", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1 || !args[0].is_map()) throw RuntimeError("map_keys(m)");
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = make_array();
         for (const auto& [k, _] : *std::get<MapPtr>(args[0].data)) arr->push_back(Value(k));
         return Value(arr);
     });
@@ -642,7 +642,7 @@ void register_v2_builtins(const std::shared_ptr<Environment>& env) {
         }
         DownloadResult r = download_file(std::get<std::string>(args[0].data), std::get<std::string>(args[1].data), opts);
         if (!r.ok) throw RuntimeError("download_file failed: " + r.error);
-        auto mp = std::make_shared<std::map<std::string, Value>>();
+        auto mp = make_map();
         (*mp)["ok"] = Value(r.ok);
         (*mp)["status"] = Value(static_cast<int64_t>(r.status));
         (*mp)["bytes_written"] = Value(static_cast<int64_t>(r.bytes_written));
@@ -699,7 +699,7 @@ void register_v2_builtins(const std::shared_ptr<Environment>& env) {
         std::vector<std::string> logs;
         HttpResponse resp = api_request(req, ro, &logs);
         Value out = http_response_to_map(resp);
-        auto arr = std::make_shared<std::vector<Value>>();
+        auto arr = make_array();
         for (const auto& l : logs) arr->push_back(Value(l));
         (*std::get<MapPtr>(out.data))["logs"] = Value(arr);
         return out;

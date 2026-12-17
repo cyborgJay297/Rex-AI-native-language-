@@ -228,10 +228,24 @@ int cmd_fmt(const std::string& path) {
         std::cerr << "error: could not open file '" << path << "'\n";
         return 1;
     }
+    std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    {
+        rex::DiagnosticEngine diags;
+        rex::Lexer lexer(path, source, diags);
+        auto tokens = lexer.tokenize();
+        rex::Parser parser(std::move(tokens), diags);
+        (void)parser.parse();
+        if (diags.has_errors()) {
+            std::cerr << diags.format_all();
+            return 1;
+        }
+    }
+    std::istringstream sin(source);
     std::vector<std::string> lines;
     std::string line;
     int indent = 0;
-    while (std::getline(in, line)) {
+    while (std::getline(sin, line)) {
         size_t a = line.find_first_not_of(" \t\r");
         if (a == std::string::npos) {
             if (lines.empty() || !lines.back().empty()) lines.push_back("");
@@ -247,7 +261,6 @@ int cmd_fmt(const std::string& path) {
             ++indent;
         }
     }
-    in.close();
     std::ofstream out(path, std::ios::trunc);
     for (const auto& l : lines) out << l << "\n";
     std::cout << "Formatted " << path << "\n";
@@ -660,7 +673,7 @@ int cmd_build_native(const std::string& path, const std::string& out_bin) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int rex_main_impl(int argc, char** argv) {
     if (argc < 2) {
         print_usage();
         return 1;
@@ -800,6 +813,7 @@ int main(int argc, char** argv) {
             else vm.execute(prog);
             return 0;
         } catch (const rex::RuntimeError& e) {
+            std::cout.flush();
             std::cerr << "runtime error";
             if (!e.span.file.empty()) {
                 std::cerr << " (" << e.span.file << ":" << e.span.line << ":" << e.span.column << ")";
@@ -859,6 +873,7 @@ int main(int argc, char** argv) {
             }
             return 0;
         } catch (const rex::RuntimeError& ex) {
+            std::cout.flush();
             std::cerr << "runtime error";
             if (!ex.span.file.empty()) {
                 std::cerr << " (" << ex.span.file << ":" << ex.span.line << ":" << ex.span.column << ")";
@@ -874,4 +889,18 @@ int main(int argc, char** argv) {
     std::cerr << "error: unknown command '" << cmd << "'\n";
     print_usage();
     return 1;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return rex_main_impl(argc, argv);
+    } catch (const std::bad_alloc&) {
+        std::cout.flush();
+        std::cerr << "runtime error: out of memory\n";
+        return 1;
+    } catch (const std::exception& ex) {
+        std::cout.flush();
+        std::cerr << "fatal error: " << ex.what() << "\n";
+        return 1;
+    }
 }

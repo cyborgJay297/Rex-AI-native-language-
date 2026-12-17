@@ -3,43 +3,153 @@
 #include <sstream>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace rex {
 
+namespace detail {
+
+namespace {
+struct DeferredNode {
+    void* ptr;
+    void (*destroy)(void*);
+};
+} // namespace
+
+void deferred_delete(void* ptr, void (*destroy)(void*)) noexcept {
+    if (!ptr) return;
+    thread_local bool draining = false;
+    thread_local std::vector<DeferredNode> pending;
+    if (draining) {
+        try {
+            pending.push_back(DeferredNode{ptr, destroy});
+            return;
+        } catch (...) {
+            destroy(ptr);
+            return;
+        }
+    }
+    draining = true;
+    destroy(ptr);
+    while (!pending.empty()) {
+        DeferredNode node = pending.back();
+        pending.pop_back();
+        node.destroy(node.ptr);
+    }
+    if (pending.capacity() > 4096) {
+        std::vector<DeferredNode>().swap(pending);
+    }
+    draining = false;
+}
+
+} // namespace detail
+
 namespace {
 
-std::string value_to_string(const Value& value, std::unordered_set<const void*>& active) {
-    if (value.is_array()) {
-        const auto& array = std::get<ArrayPtr>(value.data);
-        if (!array) return "[]";
-        if (!active.insert(array.get()).second) return "[<cycle>]";
+std::string scalar_to_string(const Value& value) {
+    if (value.is_null()) return "null";
+    if (value.is_bool()) return std::get<bool>(value.data) ? "true" : "false";
+    if (value.is_int()) return std::to_string(std::get<int64_t>(value.data));
+    if (value.is_float()) {
         std::ostringstream oss;
-        oss << "[";
-        for (size_t i = 0; i < array->size(); ++i) {
-            if (i > 0) oss << ", ";
-            oss << value_to_string((*array)[i], active);
-        }
-        oss << "]";
-        active.erase(array.get());
+        oss << std::get<double>(value.data);
         return oss.str();
     }
-    if (value.is_map()) {
-        const auto& map = std::get<MapPtr>(value.data);
-        if (!map) return "{}";
-        if (!active.insert(map.get()).second) return "{<cycle>}";
-        std::ostringstream oss;
-        oss << "{";
+    if (value.is_string()) return std::get<std::string>(value.data);
+    if (value.is_function()) return "<fn " + std::get<FunctionValue>(value.data).name + ">";
+    if (value.is_struct()) {
+        const auto& s = *std::get<StructPtr>(value.data);
+        return s.type_name + "{...}";
+    }
+    if (value.is_enum()) {
+        const auto& e = std::get<EnumValue>(value.data);
+        return e.enum_name + "." + e.variant_name;
+    }
+    if (value.is_module()) return "<module " + std::get<ModuleNamespacePtr>(value.data)->name + ">";
+    if (value.is_tensor()) return std::get<TensorPtr>(value.data)->to_string();
+    if (value.is_dataset()) return std::get<DatasetPtr>(value.data)->to_string();
+    if (value.is_model()) return std::get<ModelPtr>(value.data)->to_string();
+    if (value.is_optimizer()) return std::get<OptimizerPtr>(value.data)->to_string();
+    if (value.is_layer()) return std::get<LayerPtr>(value.data)->describe();
+    if (value.is_dataset_stream()) return std::get<DatasetStreamPtr>(value.data)->to_string();
+    return "<unknown>";
+}
+
+std::string value_to_string_iterative(const Value& root) {
+    struct Frame {
+        enum class Kind : uint8_t { Array, Map };
+        Kind kind;
+        const std::vector<Value>* arr = nullptr;
+        size_t index = 0;
+        const std::map<std::string, Value>* map = nullptr;
+        std::map<std::string, Value>::const_iterator it{};
         bool first = true;
-        for (const auto& [key, nested] : *map) {
-            if (!first) oss << ", ";
-            first = false;
-            oss << "\"" << key << "\": " << value_to_string(nested, active);
+    };
+
+    std::string out;
+    std::unordered_set<const void*> active;
+    std::vector<Frame> stack;
+
+    auto push_value = [&](const Value& v) {
+        if (v.is_array()) {
+            const auto& a = std::get<ArrayPtr>(v.data);
+            if (!a) { out += "[]"; return; }
+            if (!active.insert(a.get()).second) { out += "[<cycle>]"; return; }
+            out.push_back('[');
+            Frame f;
+            f.kind = Frame::Kind::Array;
+            f.arr = a.get();
+            f.index = 0;
+            stack.push_back(f);
+            return;
         }
-        oss << "}";
-        active.erase(map.get());
-        return oss.str();
+        if (v.is_map()) {
+            const auto& m = std::get<MapPtr>(v.data);
+            if (!m) { out += "{}"; return; }
+            if (!active.insert(m.get()).second) { out += "{<cycle>}"; return; }
+            out.push_back('{');
+            Frame f;
+            f.kind = Frame::Kind::Map;
+            f.map = m.get();
+            f.it = m->begin();
+            f.first = true;
+            stack.push_back(f);
+            return;
+        }
+        out += scalar_to_string(v);
+    };
+
+    push_value(root);
+    while (!stack.empty()) {
+        Frame& top = stack.back();
+        if (top.kind == Frame::Kind::Array) {
+            if (top.index >= top.arr->size()) {
+                out.push_back(']');
+                active.erase(top.arr);
+                stack.pop_back();
+                continue;
+            }
+            if (top.index > 0) out += ", ";
+            const Value& child = (*top.arr)[top.index++];
+            push_value(child);
+        } else {
+            if (top.it == top.map->end()) {
+                out.push_back('}');
+                active.erase(top.map);
+                stack.pop_back();
+                continue;
+            }
+            if (!top.first) out += ", ";
+            top.first = false;
+            out.push_back('"');
+            out += top.it->first;
+            out += "\": ";
+            const Value& child = top.it->second;
+            ++top.it;
+            push_value(child);
+        }
     }
-    return value.to_string();
+    return out;
 }
 
 } // namespace
@@ -78,35 +188,9 @@ std::string Value::type_name() const {
 
 std::string Value::to_string() const {
     if (is_array() || is_map()) {
-        std::unordered_set<const void*> active;
-        return value_to_string(*this, active);
+        return value_to_string_iterative(*this);
     }
-    if (is_null()) return "null";
-    if (is_bool()) return std::get<bool>(data) ? "true" : "false";
-    if (is_int()) return std::to_string(std::get<int64_t>(data));
-    if (is_float()) {
-        std::ostringstream oss;
-        oss << std::get<double>(data);
-        return oss.str();
-    }
-    if (is_string()) return std::get<std::string>(data);
-    if (is_function()) return "<fn " + std::get<FunctionValue>(data).name + ">";
-    if (is_struct()) {
-        const auto& s = *std::get<StructPtr>(data);
-        return s.type_name + "{...}";
-    }
-    if (is_enum()) {
-        const auto& e = std::get<EnumValue>(data);
-        return e.enum_name + "." + e.variant_name;
-    }
-    if (is_module()) return "<module " + std::get<ModuleNamespacePtr>(data)->name + ">";
-    if (is_tensor()) return std::get<TensorPtr>(data)->to_string();
-    if (is_dataset()) return std::get<DatasetPtr>(data)->to_string();
-    if (is_model()) return std::get<ModelPtr>(data)->to_string();
-    if (is_optimizer()) return std::get<OptimizerPtr>(data)->to_string();
-    if (is_layer()) return std::get<LayerPtr>(data)->describe();
-    if (is_dataset_stream()) return std::get<DatasetStreamPtr>(data)->to_string();
-    return "<unknown>";
+    return scalar_to_string(*this);
 }
 
 bool is_result_or_option_map(const MapPtr& mp, std::string* kind_out) {
@@ -132,7 +216,7 @@ struct PtrPairHash {
 
 using EqActiveSet = std::unordered_set<std::pair<const void*, const void*>, PtrPairHash>;
 
-bool values_equal_impl(const Value& l, const Value& r, EqActiveSet& active) {
+bool leaves_equal(const Value& l, const Value& r) {
     if (l.is_null() && r.is_null()) return true;
     if (l.is_int() && r.is_int()) return std::get<int64_t>(l.data) == std::get<int64_t>(r.data);
     if (l.is_number() && r.is_number()) return l.as_double() == r.as_double();
@@ -142,59 +226,6 @@ bool values_equal_impl(const Value& l, const Value& r, EqActiveSet& active) {
         const auto& le = std::get<EnumValue>(l.data);
         const auto& re = std::get<EnumValue>(r.data);
         return le.enum_name == re.enum_name && le.variant_name == re.variant_name;
-    }
-    if (l.is_array() && r.is_array()) {
-        const auto& la = std::get<ArrayPtr>(l.data);
-        const auto& ra = std::get<ArrayPtr>(r.data);
-        if (la.get() == ra.get()) return true;
-        if (!la || !ra || la->size() != ra->size()) return false;
-        auto key = std::make_pair<const void*, const void*>(la.get(), ra.get());
-        if (!active.insert(key).second) return true;
-        bool eq = true;
-        for (size_t i = 0; i < la->size(); ++i) {
-            if (!values_equal_impl((*la)[i], (*ra)[i], active)) {
-                eq = false;
-                break;
-            }
-        }
-        active.erase(key);
-        return eq;
-    }
-    if (l.is_map() && r.is_map()) {
-        const auto& lm = std::get<MapPtr>(l.data);
-        const auto& rm = std::get<MapPtr>(r.data);
-        if (lm.get() == rm.get()) return true;
-        if (!lm || !rm || lm->size() != rm->size()) return false;
-        auto key = std::make_pair<const void*, const void*>(lm.get(), rm.get());
-        if (!active.insert(key).second) return true;
-        bool eq = true;
-        for (const auto& [k, lv] : *lm) {
-            auto it = rm->find(k);
-            if (it == rm->end() || !values_equal_impl(lv, it->second, active)) {
-                eq = false;
-                break;
-            }
-        }
-        active.erase(key);
-        return eq;
-    }
-    if (l.is_struct() && r.is_struct()) {
-        const auto& ls = std::get<StructPtr>(l.data);
-        const auto& rs = std::get<StructPtr>(r.data);
-        if (ls.get() == rs.get()) return true;
-        if (!ls || !rs || ls->type_name != rs->type_name || ls->fields.size() != rs->fields.size()) return false;
-        auto key = std::make_pair<const void*, const void*>(ls.get(), rs.get());
-        if (!active.insert(key).second) return true;
-        bool eq = true;
-        for (const auto& [k, lv] : ls->fields) {
-            auto it = rs->fields.find(k);
-            if (it == rs->fields.end() || !values_equal_impl(lv, it->second, active)) {
-                eq = false;
-                break;
-            }
-        }
-        active.erase(key);
-        return eq;
     }
     if (l.is_tensor() && r.is_tensor()) {
         auto lt = std::get<TensorPtr>(l.data);
@@ -252,9 +283,115 @@ bool values_equal_impl(const Value& l, const Value& r, EqActiveSet& active) {
 
 } // namespace
 
-bool values_equal(const Value& l, const Value& r) {
+bool values_equal(const Value& root_l, const Value& root_r) {
+    struct Frame {
+        enum class Kind : uint8_t { Array, Map, Struct };
+        Kind kind;
+        std::pair<const void*, const void*> key{nullptr, nullptr};
+        const std::vector<Value>* la = nullptr;
+        const std::vector<Value>* ra = nullptr;
+        size_t index = 0;
+        const std::map<std::string, Value>* lm = nullptr;
+        const std::map<std::string, Value>* rm = nullptr;
+        std::map<std::string, Value>::const_iterator mit{};
+        const std::unordered_map<std::string, Value>* ls = nullptr;
+        const std::unordered_map<std::string, Value>* rs = nullptr;
+        std::unordered_map<std::string, Value>::const_iterator sit{};
+    };
+
     EqActiveSet active;
-    return values_equal_impl(l, r, active);
+    std::vector<Frame> stack;
+
+    auto push_pair = [&](const Value& l, const Value& r) -> bool {
+        if (l.is_array() || r.is_array()) {
+            if (!l.is_array() || !r.is_array()) return false;
+            const auto& la = std::get<ArrayPtr>(l.data);
+            const auto& ra = std::get<ArrayPtr>(r.data);
+            if (la.get() == ra.get()) return true;
+            if (!la || !ra || la->size() != ra->size()) return false;
+            auto key = std::make_pair<const void*, const void*>(la.get(), ra.get());
+            if (!active.insert(key).second) return true;
+            Frame f;
+            f.kind = Frame::Kind::Array;
+            f.key = key;
+            f.la = la.get();
+            f.ra = ra.get();
+            stack.push_back(f);
+            return true;
+        }
+        if (l.is_map() || r.is_map()) {
+            if (!l.is_map() || !r.is_map()) return false;
+            const auto& lm = std::get<MapPtr>(l.data);
+            const auto& rm = std::get<MapPtr>(r.data);
+            if (lm.get() == rm.get()) return true;
+            if (!lm || !rm || lm->size() != rm->size()) return false;
+            auto key = std::make_pair<const void*, const void*>(lm.get(), rm.get());
+            if (!active.insert(key).second) return true;
+            Frame f;
+            f.kind = Frame::Kind::Map;
+            f.key = key;
+            f.lm = lm.get();
+            f.rm = rm.get();
+            f.mit = lm->begin();
+            stack.push_back(f);
+            return true;
+        }
+        if (l.is_struct() || r.is_struct()) {
+            if (!l.is_struct() || !r.is_struct()) return false;
+            const auto& ls = std::get<StructPtr>(l.data);
+            const auto& rs = std::get<StructPtr>(r.data);
+            if (ls.get() == rs.get()) return true;
+            if (!ls || !rs || ls->type_name != rs->type_name || ls->fields.size() != rs->fields.size()) return false;
+            auto key = std::make_pair<const void*, const void*>(ls.get(), rs.get());
+            if (!active.insert(key).second) return true;
+            Frame f;
+            f.kind = Frame::Kind::Struct;
+            f.key = key;
+            f.ls = &ls->fields;
+            f.rs = &rs->fields;
+            f.sit = ls->fields.begin();
+            stack.push_back(f);
+            return true;
+        }
+        return leaves_equal(l, r);
+    };
+
+    if (!push_pair(root_l, root_r)) return false;
+    while (!stack.empty()) {
+        Frame& top = stack.back();
+        if (top.kind == Frame::Kind::Array) {
+            if (top.index >= top.la->size()) {
+                active.erase(top.key);
+                stack.pop_back();
+                continue;
+            }
+            const size_t i = top.index++;
+            const Value& cl = (*top.la)[i];
+            const Value& cr = (*top.ra)[i];
+            if (!push_pair(cl, cr)) return false;
+        } else if (top.kind == Frame::Kind::Map) {
+            if (top.mit == top.lm->end()) {
+                active.erase(top.key);
+                stack.pop_back();
+                continue;
+            }
+            auto it = top.mit++;
+            auto rit = top.rm->find(it->first);
+            if (rit == top.rm->end()) return false;
+            if (!push_pair(it->second, rit->second)) return false;
+        } else {
+            if (top.sit == top.ls->end()) {
+                active.erase(top.key);
+                stack.pop_back();
+                continue;
+            }
+            auto it = top.sit++;
+            auto rit = top.rs->find(it->first);
+            if (rit == top.rs->end()) return false;
+            if (!push_pair(it->second, rit->second)) return false;
+        }
+    }
+    return true;
 }
 
 } // namespace rex

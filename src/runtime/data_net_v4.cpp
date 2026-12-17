@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <fstream>
 #include <limits>
 #include <openssl/evp.h>
@@ -677,9 +678,16 @@ struct ChannelObj {
     bool closed = false;
 };
 
+struct MutexObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool locked = false;
+    std::thread::id owner{};
+};
+
 std::mutex g_conc_mu;
 std::unordered_map<int64_t, std::shared_ptr<ChannelObj>> g_channels;
-std::unordered_map<int64_t, std::shared_ptr<std::mutex>> g_mutexes;
+std::unordered_map<int64_t, std::shared_ptr<MutexObj>> g_mutexes;
 std::unordered_map<int64_t, std::shared_ptr<std::atomic<int64_t>>> g_atomics;
 std::unordered_map<int64_t, std::shared_future<Value>> g_futures;
 
@@ -758,30 +766,43 @@ void chan_close(int64_t handle) {
 int64_t mutex_create() {
     std::lock_guard<std::mutex> lk(g_conc_mu);
     int64_t id = g_next_mutex_id++;
-    g_mutexes[id] = std::make_shared<std::mutex>();
+    g_mutexes[id] = std::make_shared<MutexObj>();
     return id;
 }
 
 void mutex_lock(int64_t handle) {
-    std::shared_ptr<std::mutex> m;
+    std::shared_ptr<MutexObj> m;
     {
         std::lock_guard<std::mutex> lk(g_conc_mu);
         auto it = g_mutexes.find(handle);
         if (it == g_mutexes.end()) throw std::runtime_error("mutex_lock: invalid handle");
         m = it->second;
     }
-    m->lock();
+    const auto self = std::this_thread::get_id();
+    std::unique_lock<std::mutex> lk(m->mu);
+    if (m->locked && m->owner == self) {
+        throw std::runtime_error("mutex_lock: mutex is already locked by current thread");
+    }
+    m->cv.wait(lk, [&]() { return !m->locked; });
+    m->locked = true;
+    m->owner = self;
 }
 
 void mutex_unlock(int64_t handle) {
-    std::shared_ptr<std::mutex> m;
+    std::shared_ptr<MutexObj> m;
     {
         std::lock_guard<std::mutex> lk(g_conc_mu);
         auto it = g_mutexes.find(handle);
         if (it == g_mutexes.end()) throw std::runtime_error("mutex_unlock: invalid handle");
         m = it->second;
     }
-    m->unlock();
+    std::lock_guard<std::mutex> lk(m->mu);
+    if (!m->locked || m->owner != std::this_thread::get_id()) {
+        throw std::runtime_error("mutex_unlock: mutex is not locked by current thread");
+    }
+    m->locked = false;
+    m->owner = {};
+    m->cv.notify_one();
 }
 
 int64_t atomic_create(int64_t initial) {
