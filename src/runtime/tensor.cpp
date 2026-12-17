@@ -1,5 +1,6 @@
 #include "runtime/tensor.hpp"
 #include "runtime/cpu_backend.hpp"
+#include "runtime/int_math.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -82,17 +83,44 @@ size_t compute_numel_checked(const std::vector<int64_t>& shape) {
     return safe_shape_numel(shape);
 }
 
+template <typename IntT>
+IntT checked_double_to_int(double v, DType dt) {
+    if constexpr (std::is_same_v<IntT, int64_t>) {
+        int64_t out = 0;
+        if (!checked_double_to_i64(v, out)) {
+            throw std::runtime_error("Integer overflow/underflow for tensor dtype '" + std::string(dtype_name(dt)) + "'");
+        }
+        return out;
+    } else if constexpr (std::is_same_v<IntT, uint64_t>) {
+        uint64_t out = 0;
+        if (!checked_double_to_u64(v, out)) {
+            throw std::runtime_error("Integer overflow/underflow for tensor dtype '" + std::string(dtype_name(dt)) + "'");
+        }
+        return out;
+    } else {
+        if (!std::isfinite(v)) {
+            throw std::runtime_error("Integer overflow/underflow for tensor dtype '" + std::string(dtype_name(dt)) + "'");
+        }
+        double t = std::trunc(v);
+        if (t < static_cast<double>(std::numeric_limits<IntT>::min()) ||
+            t > static_cast<double>(std::numeric_limits<IntT>::max())) {
+            throw std::runtime_error("Integer overflow/underflow for tensor dtype '" + std::string(dtype_name(dt)) + "'");
+        }
+        return static_cast<IntT>(t);
+    }
+}
+
 double cast_scalar(double v, DType dt) {
     switch (dt) {
         case DType::Bool: return (v != 0.0) ? 1.0 : 0.0;
-        case DType::I8: return static_cast<double>(static_cast<int8_t>(v));
-        case DType::U8: return static_cast<double>(static_cast<uint8_t>(v));
-        case DType::I16: return static_cast<double>(static_cast<int16_t>(v));
-        case DType::U16: return static_cast<double>(static_cast<uint16_t>(v));
-        case DType::I32: return static_cast<double>(static_cast<int32_t>(v));
-        case DType::U32: return static_cast<double>(static_cast<uint32_t>(v));
-        case DType::I64: return static_cast<double>(static_cast<int64_t>(v));
-        case DType::U64: return static_cast<double>(static_cast<uint64_t>(v));
+        case DType::I8: return static_cast<double>(checked_double_to_int<int8_t>(v, dt));
+        case DType::U8: return static_cast<double>(checked_double_to_int<uint8_t>(v, dt));
+        case DType::I16: return static_cast<double>(checked_double_to_int<int16_t>(v, dt));
+        case DType::U16: return static_cast<double>(checked_double_to_int<uint16_t>(v, dt));
+        case DType::I32: return static_cast<double>(checked_double_to_int<int32_t>(v, dt));
+        case DType::U32: return static_cast<double>(checked_double_to_int<uint32_t>(v, dt));
+        case DType::I64: return static_cast<double>(checked_double_to_int<int64_t>(v, dt));
+        case DType::U64: return static_cast<double>(checked_double_to_int<uint64_t>(v, dt));
         case DType::F16: return static_cast<double>(f16_to_f32(f32_to_f16(static_cast<float>(v))));
         case DType::BF16: return static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(v))));
         case DType::F32: return static_cast<double>(static_cast<float>(v));
@@ -103,13 +131,46 @@ double cast_scalar(double v, DType dt) {
 
 DType promote_dtype(DType a, DType b) {
     if (a == b) return a;
-    if (a == DType::F64 || b == DType::F64) return DType::F64;
-    if (a == DType::F32 || b == DType::F32) return DType::F32;
-    if (a == DType::BF16 || b == DType::BF16) return DType::BF16;
-    if (a == DType::F16 || b == DType::F16) return DType::F16;
+    if (dtype_is_float(a) || dtype_is_float(b)) {
+        if (a == DType::F64 || b == DType::F64) return DType::F64;
+        if (a == DType::I64 || b == DType::I64 || a == DType::U64 || b == DType::U64) return DType::F64;
+        return DType::F32;
+    }
+    auto is_unsigned = [](DType d) {
+        return d == DType::Bool || d == DType::U8 || d == DType::U16 || d == DType::U32 || d == DType::U64;
+    };
+    if (a == DType::U64 || b == DType::U64) {
+        return (is_unsigned(a) && is_unsigned(b)) ? DType::U64 : DType::I64;
+    }
     if (a == DType::I64 || b == DType::I64) return DType::I64;
+    if (a == DType::U32 || b == DType::U32) {
+        return (is_unsigned(a) && is_unsigned(b)) ? DType::U32 : DType::I64;
+    }
     return DType::I32;
 }
+
+TensorPtr make_cpu_tensor(const std::vector<int64_t>& shape, DType dt, bool req_grad) {
+    if (req_grad && !dtype_is_float(dt)) {
+        throw std::runtime_error("Only floating-point tensors (f32, f64) can require gradients");
+    }
+    size_t n = compute_numel_checked(shape);
+    auto t = std::make_shared<Tensor>();
+    t->shape = shape;
+    t->strides = compute_contiguous_strides(shape);
+    t->offset = 0;
+    t->numel_cached = n;
+    t->dtype = dt;
+    t->storage = std::make_shared<TensorBuffer>(dt, n);
+    t->device = DeviceSpec{BackendKind::CPU, 0};
+    bool eff_grad = req_grad && g_grad_enabled;
+    t->requires_grad = eff_grad;
+    if (eff_grad) {
+        t->grad_storage = std::make_shared<TensorBuffer>(dt, n);
+    }
+    return t;
+}
+
+} // namespace
 
 std::vector<int64_t> broadcast_shapes(const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
     size_t nd = std::max(a.size(), b.size());
@@ -144,29 +205,6 @@ size_t broadcast_flat_index(size_t out_flat,
     }
     return phys;
 }
-
-TensorPtr make_cpu_tensor(const std::vector<int64_t>& shape, DType dt, bool req_grad) {
-    if (req_grad && !dtype_is_float(dt)) {
-        throw std::runtime_error("Only floating-point tensors (f32, f64) can require gradients");
-    }
-    size_t n = compute_numel_checked(shape);
-    auto t = std::make_shared<Tensor>();
-    t->shape = shape;
-    t->strides = compute_contiguous_strides(shape);
-    t->offset = 0;
-    t->numel_cached = n;
-    t->dtype = dt;
-    t->storage = std::make_shared<TensorBuffer>(dt, n);
-    t->device = DeviceSpec{BackendKind::CPU, 0};
-    bool eff_grad = req_grad && g_grad_enabled;
-    t->requires_grad = eff_grad;
-    if (eff_grad) {
-        t->grad_storage = std::make_shared<TensorBuffer>(dt, n);
-    }
-    return t;
-}
-
-} // namespace
 
 std::string dtype_name(DType dt) {
     switch (dt) {
@@ -293,14 +331,14 @@ void TensorBuffer::set(size_t idx, double val) {
     if (idx >= count) throw std::runtime_error("TensorBuffer index out of bounds");
     switch (dtype) {
         case DType::Bool: ptr<uint8_t>()[idx] = (val != 0.0) ? 1 : 0; break;
-        case DType::I8: ptr<int8_t>()[idx] = static_cast<int8_t>(val); break;
-        case DType::U8: ptr<uint8_t>()[idx] = static_cast<uint8_t>(val); break;
-        case DType::I16: ptr<int16_t>()[idx] = static_cast<int16_t>(val); break;
-        case DType::U16: ptr<uint16_t>()[idx] = static_cast<uint16_t>(val); break;
-        case DType::I32: ptr<int32_t>()[idx] = static_cast<int32_t>(val); break;
-        case DType::U32: ptr<uint32_t>()[idx] = static_cast<uint32_t>(val); break;
-        case DType::I64: ptr<int64_t>()[idx] = static_cast<int64_t>(val); break;
-        case DType::U64: ptr<uint64_t>()[idx] = static_cast<uint64_t>(val); break;
+        case DType::I8: ptr<int8_t>()[idx] = checked_double_to_int<int8_t>(val, dtype); break;
+        case DType::U8: ptr<uint8_t>()[idx] = checked_double_to_int<uint8_t>(val, dtype); break;
+        case DType::I16: ptr<int16_t>()[idx] = checked_double_to_int<int16_t>(val, dtype); break;
+        case DType::U16: ptr<uint16_t>()[idx] = checked_double_to_int<uint16_t>(val, dtype); break;
+        case DType::I32: ptr<int32_t>()[idx] = checked_double_to_int<int32_t>(val, dtype); break;
+        case DType::U32: ptr<uint32_t>()[idx] = checked_double_to_int<uint32_t>(val, dtype); break;
+        case DType::I64: ptr<int64_t>()[idx] = checked_double_to_int<int64_t>(val, dtype); break;
+        case DType::U64: ptr<uint64_t>()[idx] = checked_double_to_int<uint64_t>(val, dtype); break;
         case DType::F16: ptr<uint16_t>()[idx] = f32_to_f16(static_cast<float>(val)); break;
         case DType::BF16: ptr<uint16_t>()[idx] = f32_to_bf16(static_cast<float>(val)); break;
         case DType::F32: ptr<float>()[idx] = static_cast<float>(val); break;
@@ -313,8 +351,15 @@ void TensorBuffer::add(size_t idx, double delta) {
     switch (dtype) {
         case DType::F32: ptr<float>()[idx] += static_cast<float>(delta); break;
         case DType::F64: ptr<double>()[idx] += delta; break;
-        case DType::I32: ptr<int32_t>()[idx] += static_cast<int32_t>(delta); break;
-        case DType::I64: ptr<int64_t>()[idx] += static_cast<int64_t>(delta); break;
+        case DType::I64: {
+            int64_t d = checked_double_to_int<int64_t>(delta, dtype);
+            int64_t sum = 0;
+            if (!checked_i64_add(ptr<int64_t>()[idx], d, sum)) {
+                throw std::runtime_error("Integer overflow/underflow for tensor dtype 'i64'");
+            }
+            ptr<int64_t>()[idx] = sum;
+            break;
+        }
         default: set(idx, get(idx) + delta); break;
     }
 }

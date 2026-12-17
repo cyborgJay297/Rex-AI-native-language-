@@ -3,7 +3,9 @@
 #include "runtime/int_math.hpp"
 #include "runtime/nn.hpp"
 
+#include <cctype>
 #include <cmath>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -13,7 +15,26 @@ BytecodeVM::BytecodeVM(std::ostream& out) : out_(out) {}
 
 namespace {
 
+template <typename TensorOp>
+Value vm_tensor_binary(const Value& a, const Value& b, TensorOp op, const char* op_name) {
+    TensorPtr lt = a.is_tensor() ? std::get<TensorPtr>(a.data)
+                 : (a.is_number() ? Tensor::full({}, a.as_double(), DType::F64, false) : nullptr);
+    TensorPtr rt = b.is_tensor() ? std::get<TensorPtr>(b.data)
+                 : (b.is_number() ? Tensor::full({}, b.as_double(), DType::F64, false) : nullptr);
+    if (!lt || !rt) {
+        throw RuntimeError(std::string("VM: invalid operands for '") + op_name + "'");
+    }
+    try {
+        return Value(op(lt, rt));
+    } catch (const RuntimeError&) {
+        throw;
+    } catch (const std::exception& e) {
+        throw RuntimeError(e.what());
+    }
+}
+
 Value vm_add(const Value& a, const Value& b) {
+    if (a.is_tensor() || b.is_tensor()) return vm_tensor_binary(a, b, tensor_add, "+");
     if (a.is_int() && b.is_int()) {
         int64_t result = 0;
         if (!checked_i64_add(std::get<int64_t>(a.data), std::get<int64_t>(b.data), result)) {
@@ -23,11 +44,11 @@ Value vm_add(const Value& a, const Value& b) {
     }
     if (a.is_number() && b.is_number()) return Value(a.as_double() + b.as_double());
     if (a.is_string() && b.is_string()) return Value(std::get<std::string>(a.data) + std::get<std::string>(b.data));
-    if (a.is_tensor() && b.is_tensor()) return Value(tensor_add(std::get<TensorPtr>(a.data), std::get<TensorPtr>(b.data)));
     throw RuntimeError("VM: invalid operands for '+'");
 }
 
 Value vm_sub(const Value& a, const Value& b) {
+    if (a.is_tensor() || b.is_tensor()) return vm_tensor_binary(a, b, tensor_sub, "-");
     if (a.is_int() && b.is_int()) {
         int64_t result = 0;
         if (!checked_i64_sub(std::get<int64_t>(a.data), std::get<int64_t>(b.data), result)) {
@@ -36,11 +57,11 @@ Value vm_sub(const Value& a, const Value& b) {
         return Value(result);
     }
     if (a.is_number() && b.is_number()) return Value(a.as_double() - b.as_double());
-    if (a.is_tensor() && b.is_tensor()) return Value(tensor_sub(std::get<TensorPtr>(a.data), std::get<TensorPtr>(b.data)));
     throw RuntimeError("VM: invalid operands for '-'");
 }
 
 Value vm_mul(const Value& a, const Value& b) {
+    if (a.is_tensor() || b.is_tensor()) return vm_tensor_binary(a, b, tensor_mul, "*");
     if (a.is_int() && b.is_int()) {
         int64_t result = 0;
         if (!checked_i64_mul(std::get<int64_t>(a.data), std::get<int64_t>(b.data), result)) {
@@ -49,11 +70,11 @@ Value vm_mul(const Value& a, const Value& b) {
         return Value(result);
     }
     if (a.is_number() && b.is_number()) return Value(a.as_double() * b.as_double());
-    if (a.is_tensor() && b.is_tensor()) return Value(tensor_mul(std::get<TensorPtr>(a.data), std::get<TensorPtr>(b.data)));
     throw RuntimeError("VM: invalid operands for '*'");
 }
 
 Value vm_div(const Value& a, const Value& b) {
+    if (a.is_tensor() || b.is_tensor()) return vm_tensor_binary(a, b, tensor_div, "/");
     if (a.is_int() && b.is_int()) {
         int64_t d = std::get<int64_t>(b.data);
         if (d == 0) throw RuntimeError("Division by zero");
@@ -68,7 +89,6 @@ Value vm_div(const Value& a, const Value& b) {
         if (d == 0.0) throw RuntimeError("Division by zero");
         return Value(a.as_double() / d);
     }
-    if (a.is_tensor() && b.is_tensor()) return Value(tensor_div(std::get<TensorPtr>(a.data), std::get<TensorPtr>(b.data)));
     throw RuntimeError("VM: invalid operands for '/'");
 }
 
@@ -85,13 +105,38 @@ Value vm_mod(const Value& a, const Value& b) {
     throw RuntimeError("VM: '%' requires integers");
 }
 
-bool vm_eq(const Value& a, const Value& b) {
-    if (a.is_null() && b.is_null()) return true;
-    if (a.is_int() && b.is_int()) return std::get<int64_t>(a.data) == std::get<int64_t>(b.data);
-    if (a.is_number() && b.is_number()) return a.as_double() == b.as_double();
-    if (a.is_bool() && b.is_bool()) return std::get<bool>(a.data) == std::get<bool>(b.data);
-    if (a.is_string() && b.is_string()) return std::get<std::string>(a.data) == std::get<std::string>(b.data);
-    return false;
+std::optional<Value> lookup_debug_var(std::shared_ptr<Environment> env, const std::string& vname) {
+    const std::string prefix = vname + "$";
+    for (; env; env = env->parent()) {
+        const auto& b = env->bindings();
+        if (b.find(vname) != b.end()) {
+            return env->get(vname, SourceSpan{});
+        }
+        std::string best_key;
+        uint64_t best_seq = 0;
+        bool found = false;
+        for (const auto& [k, _] : b) {
+            if (k.size() > prefix.size() && k.compare(0, prefix.size(), prefix) == 0) {
+                bool all_digits = true;
+                uint64_t seq = 0;
+                for (size_t idx = prefix.size(); idx < k.size(); ++idx) {
+                    unsigned char ch = static_cast<unsigned char>(k[idx]);
+                    if (!std::isdigit(ch)) {
+                        all_digits = false;
+                        break;
+                    }
+                    seq = seq * 10 + static_cast<uint64_t>(ch - '0');
+                }
+                if (all_digits && (!found || seq > best_seq)) {
+                    found = true;
+                    best_seq = seq;
+                    best_key = k;
+                }
+            }
+        }
+        if (found) return env->get(best_key, SourceSpan{});
+    }
+    return std::nullopt;
 }
 
 template <typename Predicate>
@@ -110,41 +155,55 @@ bool vm_relational(const Value& a, const Value& b, Predicate predicate) {
 Value BytecodeVM::execute(const BytecodeProgram& prog) {
     std::istringstream empty_in;
     std::ostringstream null_dbg;
-    return execute_debug(prog, empty_in, null_dbg);
+    return execute_impl(prog, empty_in, null_dbg, false);
 }
 
 Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, std::ostream& dbg_out) {
-    constexpr size_t kMaxCallFrames = 1024;
+    return execute_impl(prog, in, dbg_out, true);
+}
+
+Value BytecodeVM::execute_impl(const BytecodeProgram& prog, std::istream& in, std::ostream& dbg_out, bool interactive) {
     std::string verr;
     if (!validate_bytecode(prog, verr)) {
         throw RuntimeError("Bytecode verification failed: " + verr);
     }
 
     auto global_env = std::make_shared<Environment>();
+    struct EnvCleanup {
+        std::shared_ptr<Environment> env;
+        ~EnvCleanup() {
+            if (env) env->clear();
+        }
+    } global_cleanup{global_env};
     register_all_builtins(global_env);
 
-    std::unordered_map<std::string, BcFunction> fn_map;
-    for (const auto& f : prog.functions) {
-        fn_map[f.name] = f;
-        FunctionValue fv;
-        fv.name = f.name;
-        global_env->define(f.name, Value(std::move(fv)), true);
+    // Backward compatibility with v1 .rexc files that omit MAKE_CLOSURE.
+    if (prog.version < 2) {
+        for (size_t i = 0; i < prog.functions.size(); ++i) {
+            FunctionValue fv;
+            fv.name = prog.functions[i].name;
+            fv.closure = global_env;
+            fv.bc_fn_index = static_cast<int32_t>(i);
+            global_env->define(prog.functions[i].name, Value(std::move(fv)), true);
+        }
     }
 
     std::vector<Value> stack;
     std::vector<CallFrame> frames;
-    frames.push_back({"<main>", static_cast<uint32_t>(prog.code.size()), global_env});
+    frames.push_back({"<main>", static_cast<uint32_t>(prog.code.size()), global_env, global_env});
 
-    bool step_mode = false;
+    bool dbg_active = interactive;
+    bool step_mode = interactive;
     std::set<int32_t> breakpoints;
-    int32_t last_dbg_line = -1;
-
-    // We enable debugger loop whenever breakpoints exist or step_mode is toggled,
-    // and if the caller passed a non-empty stream or std::cin, enter step_mode on start.
-    if (in.rdbuf() == std::cin.rdbuf()) {
-        step_mode = true;
+    std::set<int32_t> valid_lines;
+    if (dbg_active) {
+        for (const auto& ins : prog.code) {
+            if (ins.line > 0) valid_lines.insert(ins.line);
+        }
         dbg_out << "REX Debugger ready. Commands: b <line>, s (step), c (continue), p <var>, bt, q (quit)\n";
     }
+    int32_t prev_exec_line = -1;
+    size_t prev_exec_depth = 0;
 
     ins_count_ = 0;
     uint32_t ip = 0;
@@ -159,14 +218,15 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
         const auto& ins = prog.code[ip];
 
         // Interactive debugger hook
-        if (step_mode || (ins.line > 0 && ins.line != last_dbg_line && breakpoints.count(ins.line))) {
-            if (ins.line > 0) {
-                last_dbg_line = ins.line;
+        if (dbg_active && ins.line > 0) {
+            const bool at_new_location = (ins.line != prev_exec_line || frames.size() != prev_exec_depth);
+            if (at_new_location && (step_mode || breakpoints.count(ins.line))) {
                 dbg_out << "[line " << ins.line << " ip=" << ip << " " << opcode_name(ins.op) << "]\n";
                 while (true) {
                     dbg_out << "(rex-dbg) " << std::flush;
                     std::string cmd_line;
                     if (!std::getline(in, cmd_line)) {
+                        dbg_active = false;
                         step_mode = false;
                         break;
                     }
@@ -181,18 +241,30 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
                         break;
                     } else if (cmd == "b" || cmd == "break") {
                         int32_t bline = 0;
-                        if (iss >> bline && bline > 0) {
+                        std::string extra;
+                        if (!(iss >> bline) || (iss >> extra) || bline <= 0) {
+                            dbg_out << "Usage: b <line>\n";
+                        } else if (!valid_lines.count(bline)) {
+                            dbg_out << "Error: no executable code at line " << bline;
+                            if (!valid_lines.empty()) {
+                                dbg_out << " (valid lines: " << *valid_lines.begin()
+                                        << ".." << *valid_lines.rbegin() << ")";
+                            }
+                            dbg_out << "\n";
+                        } else {
                             breakpoints.insert(bline);
                             dbg_out << "Breakpoint set at line " << bline << "\n";
                         }
                     } else if (cmd == "p" || cmd == "print") {
                         std::string vname;
                         if (iss >> vname) {
-                            try {
-                                dbg_out << vname << " = " << frames.back().env->get(vname, SourceSpan{}).to_string() << "\n";
-                            } catch (const std::exception& ex) {
-                                dbg_out << ex.what() << "\n";
+                            if (auto val = lookup_debug_var(frames.back().env, vname)) {
+                                dbg_out << vname << " = " << val->to_string() << "\n";
+                            } else {
+                                dbg_out << "Undefined identifier '" << vname << "'\n";
                             }
+                        } else {
+                            dbg_out << "Usage: p <var>\n";
                         }
                     } else if (cmd == "bt") {
                         for (size_t fi = frames.size(); fi > 0; --fi) {
@@ -205,6 +277,8 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
                     }
                 }
             }
+            prev_exec_line = ins.line;
+            prev_exec_depth = frames.size();
         }
 
         ++ins_count_;
@@ -238,7 +312,7 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
                 break;
             case OpCode::DEFINE_VAR: {
                 Value v = pop();
-                frames.back().env->define(prog.names[ins.a], std::move(v), ins.b != 0);
+                frames.back().env->define(prog.names[ins.a], std::move(v), (ins.b & 1u) != 0, (ins.b & 2u) != 0);
                 ++ip;
                 break;
             }
@@ -302,6 +376,15 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
                     stack.emplace_back(result);
                 }
                 else if (a.is_float()) stack.emplace_back(-std::get<double>(a.data));
+                else if (a.is_tensor()) {
+                    try {
+                        stack.emplace_back(tensor_neg(std::get<TensorPtr>(a.data)));
+                    } catch (const RuntimeError&) {
+                        throw;
+                    } catch (const std::exception& e) {
+                        throw RuntimeError(e.what());
+                    }
+                }
                 else throw RuntimeError("VM: invalid operand for unary '-'");
                 ++ip;
                 break;
@@ -316,14 +399,14 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
             case OpCode::EQ: {
                 Value b = pop();
                 Value a = pop();
-                stack.emplace_back(vm_eq(a, b));
+                stack.emplace_back(values_equal(a, b));
                 ++ip;
                 break;
             }
             case OpCode::NEQ: {
                 Value b = pop();
                 Value a = pop();
-                stack.emplace_back(!vm_eq(a, b));
+                stack.emplace_back(!values_equal(a, b));
                 ++ip;
                 break;
             }
@@ -376,24 +459,36 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
                 if (std::holds_alternative<FunctionValue>(callee.data)) {
                     const auto& f = std::get<FunctionValue>(callee.data);
                     if (f.native_fn) {
-                        stack.push_back(f.native_fn(args));
+                        try {
+                            stack.push_back(f.native_fn(args));
+                        } catch (const RuntimeError&) {
+                            throw;
+                        } catch (const std::exception& e) {
+                            throw RuntimeError(e.what());
+                        }
                         ++ip;
                     } else {
-                        auto it = fn_map.find(f.name);
-                        if (it == fn_map.end()) throw RuntimeError("VM: unknown function '" + f.name + "'");
-                        const auto& bcf = it->second;
+                        if (f.bc_fn_index < 0 || static_cast<size_t>(f.bc_fn_index) >= prog.functions.size()) {
+                            throw RuntimeError("VM: unknown function '" + f.name + "'");
+                        }
+                        const auto& bcf = prog.functions[static_cast<size_t>(f.bc_fn_index)];
                         if (args.size() != bcf.params.size()) {
                             throw RuntimeError("VM: function '" + bcf.name + "' expected " +
                                                std::to_string(bcf.params.size()) + " args, got " + std::to_string(args.size()));
                         }
-                        auto fn_env = std::make_shared<Environment>(global_env);
+                        if (frames.size() >= static_cast<size_t>(max_call_depth_) + 1) {
+                            throw RuntimeError("VM: maximum call depth of " + std::to_string(max_call_depth_) +
+                                               " exceeded in '" + bcf.name + "' (see --max-depth)");
+                        }
+                        auto parent_env = f.closure ? f.closure : f.weak_closure.lock();
+                        if (!parent_env) {
+                            throw RuntimeError("VM: function closure has expired");
+                        }
+                        auto fn_env = std::make_shared<Environment>(std::move(parent_env));
                         for (size_t i = 0; i < bcf.params.size(); ++i) {
-                            fn_env->define(bcf.params[i], std::move(args[i]), true);
+                            fn_env->define(bcf.params[i], std::move(args[i]), false);
                         }
-                        if (frames.size() >= kMaxCallFrames + 1) {
-                            throw RuntimeError("VM: maximum call depth exceeded");
-                        }
-                        frames.push_back(CallFrame{bcf.name, static_cast<uint32_t>(ip + 1), fn_env});
+                        frames.push_back(CallFrame{bcf.name, static_cast<uint32_t>(ip + 1), fn_env, fn_env});
                         ip = bcf.entry_ip;
                     }
                 } else {
@@ -486,9 +581,22 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
                 Value target = pop();
                 const std::string& mem = prog.names[ins.a];
                 if (target.is_map()) {
-                    const auto& mp = *std::get<MapPtr>(target.data);
+                    const auto& map_ptr = std::get<MapPtr>(target.data);
+                    const auto& mp = *map_ptr;
                     auto it = mp.find(mem);
-                    stack.push_back(it != mp.end() ? it->second : Value{});
+                    if (it == mp.end()) {
+                        std::string kind;
+                        if (is_result_or_option_map(map_ptr, &kind) &&
+                            (mem == "unwrap" || mem == "unwrap_or" ||
+                             mem == "is_ok" || mem == "is_err" ||
+                             mem == "is_some" || mem == "is_none")) {
+                            throw RuntimeError("Type '" + kind + "' has no method '." + mem +
+                                               "()'; call '" + mem + "(value)' instead");
+                        }
+                        stack.push_back(Value{});
+                    } else {
+                        stack.push_back(it->second);
+                    }
                 } else if (target.is_struct()) {
                     const auto& st = std::get<StructPtr>(target.data);
                     auto it = st->fields.find(mem);
@@ -563,6 +671,29 @@ Value BytecodeVM::execute_debug(const BytecodeProgram& prog, std::istream& in, s
                 frames.back().env->define(bc_model.name,
                                           Value(ModelValue::create(bc_model.name, std::move(layers))),
                                           false);
+                ++ip;
+                break;
+            }
+            case OpCode::MAKE_CLOSURE: {
+                const auto& bcf = prog.functions[ins.a];
+                FunctionValue fv;
+                fv.name = bcf.name;
+                fv.closure = frames.back().env;
+                fv.bc_fn_index = static_cast<int32_t>(ins.a);
+                stack.emplace_back(std::move(fv));
+                ++ip;
+                break;
+            }
+            case OpCode::PUSH_SCOPE: {
+                frames.back().env = std::make_shared<Environment>(frames.back().env);
+                ++ip;
+                break;
+            }
+            case OpCode::POP_SCOPE: {
+                if (frames.back().env == frames.back().base_env || !frames.back().env->parent()) {
+                    throw RuntimeError("VM: scope underflow");
+                }
+                frames.back().env = frames.back().env->parent();
                 ++ip;
                 break;
             }

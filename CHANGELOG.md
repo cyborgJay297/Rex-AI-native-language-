@@ -1,5 +1,31 @@
 # Changelog
 
+## [Unreleased]
+### Fixed
+- **Equality & pattern matching (#1):** Implemented cycle-safe structural `==` / `!=` for tensors (dtype, shape, and logical elements including transposed views), arrays, maps, and `Option`/`Result` values across both the interpreter and bytecode VM, as well as `match` patterns.
+- **Bytecode VM closures (#2):** Added `.rexc` v2 with `MAKE_CLOSURE`, `PUSH_SCOPE`, and `POP_SCOPE` opcodes (retaining v1 fallback), `topo_order` multi-module compilation (rejecting unsupported aliased imports at compile time), and `Environment::clear()` teardown so escaping closures do not leak reference cycles under LSan.
+- **VM tensor-scalar arithmetic (#3):** Added tensor-scalar `+`, `-`, `*`, `/` (both operand orders) and unary `-tensor` in `BytecodeVM` matching the interpreter.
+- **Checked integer tensors & promotion (#4, #5):** Added overflow, underflow, and division-by-zero checks for integer tensor arithmetic and stores. Updated `promote_dtype` so `float + i64/u64` promotes to `f64` and narrower `int + float` (and `f16 + bf16`) promotes to `f32`, avoiding silent `f16` overflow to `inf`.
+- **HTTP/WS request validation (#6, #9):** Rejected CR/LF and control characters in URLs, WebSocket URLs, HTTP methods, and header names/values (allowing `\t` in values). Rejected caller-supplied `Host`, `Content-Length`, and `Transfer-Encoding` headers before connecting; emitted computed `Host` (with bracketed IPv6 literals) and body `Content-Length`; stripped `Authorization`, `Proxy-Authorization`, and `Cookie` case-insensitively on cross-origin redirects.
+- **ONNX export (#7):** Rejected empty models in `export_onnx_binary`, emitted `ValueInfoProto.type.tensor_type` (`FLOAT` and `TensorShapeProto` dimensions), and encoded `INTS` attributes on protobuf field 8 (`AttributeProto.ints`) for `Conv`, `MaxPool`, and `AveragePool` so exported models pass `onnx.checker` and `onnxruntime`.
+- **Standalone native builds (#8, #8b, #27):** Embedded and loaded `.rexc` directly from memory via `load_rexc_from_memory` (no runtime `TMPDIR` files), used a unique temporary directory during compilation, rejected VM-incompatible programs before linking, wrapped the generated stub in `try/catch` (printing `runtime error: ...` and exiting `1` instead of aborting), forwarded CMake sanitizer flags (`REX_NATIVE_SANITIZER_FLAGS`), and honored `REX_CXX`.
+- **`train` config validation (#10):** Rejected unknown keys and unsupported `optimizer` / `loss` values in both semantic analysis and the interpreter (accepted: `optimizer` = `"adam"` / `"sgd"`, `loss` = `"mse"` / `"cross_entropy"`, `epochs`, `lr`, `batch`).
+- **Package manager atomicity & init (#11, #12, #19):** Staged and SHA-256-verified package artifacts before atomically updating `rex.toml`, `rex.lock`, and the cache; rejected directory-valued local package sources with a clear error without mutating project state; derived the default name in `rex init` from the canonical directory basename instead of `"."` (falling back to `"my_rex_app"`).
+- **Runtime conversions & JSON (#13, #14, #23, #24, #25):** Range-checked `to_int()` doubles before casting to `i64`; decoded JSON UTF-16 surrogate pairs to 4-byte UTF-8 and rejected lone/mismatched surrogates; added boolean array support to `tensor_from` (defaulting to `bool`); preserved trailing `.0` for integral JSON floats and serialized `none()` as `null`, `some(x)` as `x`, `ok(x)` as `{"ok":x}`, and `err(e)` as `{"err":e}` without leaking `_kind`; replaced raw `stod` overflow messages with `JSON parse error: number out of range at position N`.
+- **Debugger (#15):** Fixed breakpoints inside functions so they hit repeatedly via `(line, call_depth)` tracking, validated `b <line>` against executable lines, and fixed `s` / `p` handling.
+- **Recursion depth parity (#16):** Unified default call depth at `64` (max `256`) with matching frame counts across the interpreter and bytecode VM, and honored `--max-depth` (before or after the path) in `run`, `profile`, `vm`, and `debug` (exit `2` on invalid values).
+- **GCC 12 `-DREX_WERROR=ON` (#17):** Resolved `-Wrestrict`, `-Warray-bounds`, `-Waggressive-loop-optimizations`, and `-Wstringop-overflow` failures at `-O2`, `-O3`, and under ASan+UBSan.
+- **Directory input rejection (#18):** Enforced `is_regular_file` across module loading, `.rexc` loading, `rex doc`, `rex publish`, and `compile_frontend` so directories are rejected with a non-zero exit.
+- **Version consistency (#20):** Added `src/version.hpp` (`rex::kRexVersion`, populated from `CMakeLists.txt`) and aligned the CLI banners, HTTP `User-Agent` (`REX/4.1.1`), ONNX `producer_version`, persistence, tests, benchmarks, and docs.
+- **Type annotations & diagnostics (#21, #22, #26):** Expanded `tensor<DType>` annotations to all 13 runtime dtypes and updated `E2006`; added `Option<T>` and `Result<T, E>` type annotations plus `E2017` and runtime hints pointing `.unwrap()`-style method calls to function form (`unwrap(value)`); fixed `const` reassignment diagnostics to report `'const'` instead of `'let'`.
+- **Tensor mask broadcasting & `range()` (#28):** Added mask broadcasting to `masked_fill` and bounded eager `range()` to `10,000,000` elements with a clear `RuntimeError` instead of raw `std::bad_alloc`.
+- **Tests:** Added 37 regression checks in `tests/test_v4.cpp` (219 total passing across Release, RelWithDebInfo, and ASan+UBSan+LSan).
+
+### Documentation
+- Expanded `docs/cheat_sheet.md` into a full quick reference covering all CLI/debugger commands, syntax, types, operators, builtins, networking/security rules, and VM compatibility.
+- Rewrote `docs/tutorials.md` as a hands-on 11-lesson walkthrough with runnable code snippets, expected outputs, and exercises.
+- Updated `docs/language_spec.md` and `docs/onnx_compatibility.md` to match current syntax, execution modes, and ONNX export/import support.
+
 ## [4.1.1] - 2026-12-16
 ### Fixed
 - Hardened integer arithmetic, numeric literal parsing, parser depth limits, and CLI path handling.

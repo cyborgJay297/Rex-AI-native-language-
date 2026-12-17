@@ -25,7 +25,9 @@ enum class TypeKind {
     Struct,
     Enum,
     Optimizer,
-    Agent
+    Agent,
+    Option,
+    Result
 };
 
 struct Type;
@@ -34,8 +36,10 @@ using TypePtr = std::shared_ptr<Type>;
 struct Type {
     TypeKind kind = TypeKind::Unknown;
 
-    // For Array
+    // For Array / Map / Option / Result (ok payload)
     TypePtr elem_type;
+    // For Result (error payload)
+    TypePtr err_type;
 
     // For Tensor
     std::string tensor_dtype;
@@ -60,6 +64,8 @@ struct Type {
     static TypePtr make_function(std::vector<TypePtr> params, TypePtr ret);
     static TypePtr make_struct(std::string name, std::unordered_map<std::string, TypePtr> fields);
     static TypePtr make_enum(std::string name, std::vector<std::string> variants);
+    static TypePtr make_option(TypePtr inner);
+    static TypePtr make_result(TypePtr ok_type, TypePtr err_type);
 };
 
 TypePtr parse_type_string(const std::string& raw,

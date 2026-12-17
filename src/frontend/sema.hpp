@@ -19,6 +19,7 @@ struct Symbol {
     const FnDecl* fn_decl = nullptr;
     SourceSpan span;
     const ModuleUnit* origin_module = nullptr;
+    bool is_const = false;
 };
 
 class SemaScope : public std::enable_shared_from_this<SemaScope> {

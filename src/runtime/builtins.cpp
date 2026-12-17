@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <new>
 #include <sstream>
+#include <stdexcept>
 
 namespace rex {
 
@@ -40,30 +42,40 @@ DType parse_opt_dtype(const std::vector<Value>& args, size_t idx) {
 }
 
 void flatten_nested_array(const Value& v,
-                          std::vector<int64_t>& shape,
+                          const std::vector<int64_t>& shape,
                           std::vector<double>& flat,
-                          size_t depth) {
+                          size_t depth,
+                          bool& all_bool) {
+    if (v.is_bool()) {
+        if (depth != shape.size()) {
+            throw RuntimeError("tensor_from(): inconsistent nesting depth");
+        }
+        flat.push_back(std::get<bool>(v.data) ? 1.0 : 0.0);
+        return;
+    }
     if (v.is_number()) {
         if (depth != shape.size()) {
             throw RuntimeError("tensor_from(): inconsistent nesting depth");
         }
+        all_bool = false;
         flat.push_back(v.as_double());
         return;
     }
     if (!v.is_array()) {
-        throw RuntimeError("tensor_from(): elements must be numbers or nested arrays");
+        throw RuntimeError("tensor_from(): elements must be numbers, booleans, or nested arrays");
+    }
+    if (depth >= shape.size()) {
+        throw RuntimeError("tensor_from(): inconsistent nesting depth");
     }
     const auto& vec = *std::get<ArrayPtr>(v.data);
     if (vec.empty()) {
         throw RuntimeError("tensor_from(): empty inner array not allowed");
     }
-    if (depth == shape.size()) {
-        shape.push_back(static_cast<int64_t>(vec.size()));
-    } else if (shape[depth] != static_cast<int64_t>(vec.size())) {
+    if (shape[depth] != static_cast<int64_t>(vec.size())) {
         throw RuntimeError("tensor_from(): ragged/non-rectangular array");
     }
     for (const auto& el : vec) {
-        flatten_nested_array(el, shape, flat, depth + 1);
+        flatten_nested_array(el, shape, flat, depth + 1, all_bool);
     }
 }
 
@@ -112,7 +124,24 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
             throw RuntimeError("range() expects (end) or (start, end) integer arguments");
         }
         auto vec = std::make_shared<std::vector<Value>>();
-        for (int64_t i = start; i < end; ++i) vec->emplace_back(i);
+        if (start < end) {
+            const uint64_t count = static_cast<uint64_t>(end) - static_cast<uint64_t>(start);
+            constexpr uint64_t kMaxRangeElements = 10000000ULL;
+            if (count > kMaxRangeElements) {
+                throw RuntimeError("range(): requested size " + std::to_string(count) +
+                                   " exceeds maximum allowed size of " + std::to_string(kMaxRangeElements));
+            }
+            try {
+                vec->reserve(static_cast<size_t>(count));
+                for (uint64_t k = 0; k < count; ++k) {
+                    vec->emplace_back(static_cast<int64_t>(static_cast<uint64_t>(start) + k));
+                }
+            } catch (const std::bad_alloc&) {
+                throw RuntimeError("range(): out of memory allocating " + std::to_string(count) + " elements");
+            } catch (const std::length_error&) {
+                throw RuntimeError("range(): requested size " + std::to_string(count) + " exceeds maximum vector length");
+            }
+        }
         return Value(vec);
     });
 
@@ -160,7 +189,13 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
     def("to_int", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 1) throw RuntimeError("to_int() expects 1 argument");
         if (args[0].is_int()) return args[0];
-        if (args[0].is_float()) return Value(static_cast<int64_t>(std::get<double>(args[0].data)));
+        if (args[0].is_float()) {
+            int64_t out = 0;
+            if (!checked_double_to_i64(std::get<double>(args[0].data), out)) {
+                throw RuntimeError("to_int(): value out of i64 range");
+            }
+            return Value(out);
+        }
         if (args[0].is_bool()) return Value(static_cast<int64_t>(std::get<bool>(args[0].data) ? 1 : 0));
         if (args[0].is_string()) {
             try { return Value(static_cast<int64_t>(std::stoll(std::get<std::string>(args[0].data)))); }
@@ -301,8 +336,11 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
         std::vector<int64_t> shape;
         infer_shape_first(args[0], shape);
         std::vector<double> flat;
-        flatten_nested_array(args[0], shape, flat, 0);
-        return Value(Tensor::from_flat(shape, std::move(flat), parse_opt_dtype(args, 1)));
+        bool all_bool = true;
+        flatten_nested_array(args[0], shape, flat, 0, all_bool);
+        DType dt = (args.size() >= 2) ? parse_opt_dtype(args, 1)
+                 : ((!flat.empty() && all_bool) ? DType::Bool : DType::F64);
+        return Value(Tensor::from_flat(shape, std::move(flat), dt));
     });
 
     def("tensor_arange", [](const std::vector<Value>& args) -> Value {

@@ -1,13 +1,17 @@
 #include "pkg/pkg_manager.hpp"
+#include "platform/platform.hpp"
 #include "runtime/json.hpp"
 #include "runtime/net.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -162,8 +166,7 @@ PackageManager::Manifest PackageManager::read_manifest() const {
 }
 
 void PackageManager::write_manifest(const Manifest& m) const {
-    std::ofstream out(toml_path(), std::ios::trunc);
-    if (!out) throw std::runtime_error("Failed to write rex.toml");
+    std::ostringstream out;
     out << "[package]\n";
     out << "name = \"" << quote_toml(m.name) << "\"\n";
     out << "version = \"" << quote_toml(m.version) << "\"\n";
@@ -172,6 +175,7 @@ void PackageManager::write_manifest(const Manifest& m) const {
     for (const auto& [k, v] : m.deps) {
         out << quote_toml(k) << " = \"" << quote_toml(v) << "\"\n";
     }
+    platform::write_file_atomic(toml_path(), out.str());
 }
 
 std::vector<LockEntry> PackageManager::read_lock() const {
@@ -221,9 +225,7 @@ void PackageManager::write_lock(const std::vector<LockEntry>& entries) const {
     JsonObject root;
     root["lock_version"] = JsonValue(int64_t{1});
     root["packages"] = JsonValue(std::move(arr));
-    std::ofstream out(lock_path(), std::ios::trunc);
-    if (!out) throw std::runtime_error("Failed to write rex.lock");
-    out << JsonValue(std::move(root)).stringify(2) << "\n";
+    platform::write_file_atomic(lock_path(), JsonValue(std::move(root)).stringify(2) + "\n");
 }
 
 std::map<std::string, std::vector<RegistryPackageVersion>> PackageManager::load_registry() const {
@@ -373,47 +375,144 @@ std::vector<LockEntry> PackageManager::resolve_dependencies(
     return lock;
 }
 
-void PackageManager::install_entry(const LockEntry& entry, const RegistryPackageVersion& ver) const {
-    if (!is_safe_pkg_name(entry.name)) {
-        throw std::runtime_error("Unsafe package name rejected: " + entry.name);
+std::vector<PackageManager::StagedEntry> PackageManager::stage_and_verify(
+    const std::vector<LockEntry>& lock) const {
+    auto to_lower_hex = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    const bool cache_existed = fs::exists(cache_dir_);
+    std::vector<std::string> created_temps;
+    std::vector<StagedEntry> staged;
+    staged.reserve(lock.size());
+
+    auto cleanup_temps = [&]() {
+        std::error_code ec;
+        for (const auto& tf : created_temps) fs::remove(tf, ec);
+        if (!cache_existed && fs::is_directory(cache_dir_, ec) && fs::is_empty(cache_dir_, ec)) {
+            fs::remove(cache_dir_, ec);
+        }
+    };
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    std::random_device rd;
+    const uint64_t nonce = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+
+    try {
+        for (size_t idx = 0; idx < lock.size(); ++idx) {
+            const auto& entry = lock[idx];
+            if (!is_safe_pkg_name(entry.name)) {
+                throw std::runtime_error("Unsafe package name rejected: " + entry.name);
+            }
+            StagedEntry se;
+            se.entry = entry;
+            se.cached_file = (fs::path(cache_dir_) / (entry.name + "-" + entry.version + ".rex")).string();
+            const std::string& src = entry.source;
+            std::error_code ec;
+
+            if (fs::is_regular_file(se.cached_file, ec) && !ec) {
+                if (!entry.sha256.empty()) {
+                    std::string actual = sha256_file(se.cached_file);
+                    if (to_lower_hex(actual) != to_lower_hex(entry.sha256)) {
+                        fs::remove(se.cached_file, ec);
+                        throw std::runtime_error("SHA-256 verification failed for package '" + entry.name +
+                                                 "': expected " + entry.sha256 + ", got " + actual);
+                    }
+                }
+                se.from_cache = true;
+                staged.push_back(std::move(se));
+                continue;
+            }
+
+            if (src.rfind("http://", 0) != 0 && src.rfind("https://", 0) != 0) {
+                if (!fs::exists(src, ec) || ec) {
+                    throw std::runtime_error("Package source not found: " + src);
+                }
+                if (fs::is_directory(src, ec) && !ec) {
+                    throw std::runtime_error("Package source for '" + entry.name + "' is a directory ('" + src +
+                                             "'); only single-file (.rex) package sources are supported");
+                }
+                if (!fs::is_regular_file(src, ec) || ec) {
+                    throw std::runtime_error("Package source for '" + entry.name + "' is not a regular file: " + src);
+                }
+            }
+
+            fs::create_directories(cache_dir_);
+            std::string tmp_file = (fs::path(cache_dir_) /
+                (".tmp-" + entry.name + "-" + entry.version + "-" + std::to_string(stamp) + "-" +
+                 std::to_string(nonce) + "-" + std::to_string(idx) + ".rex")).string();
+            created_temps.push_back(tmp_file);
+
+            if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
+                DownloadOptions opts;
+                opts.expected_sha256 = entry.sha256;
+                DownloadResult dr = download_file(src, tmp_file, opts);
+                if (!dr.ok) {
+                    throw std::runtime_error("Failed downloading package '" + entry.name + "': " + dr.error);
+                }
+            } else {
+                fs::copy_file(src, tmp_file, fs::copy_options::overwrite_existing);
+            }
+
+            if (!entry.sha256.empty()) {
+                std::string actual = sha256_file(tmp_file);
+                if (to_lower_hex(actual) != to_lower_hex(entry.sha256)) {
+                    throw std::runtime_error("SHA-256 verification failed for package '" + entry.name +
+                                             "': expected " + entry.sha256 + ", got " + actual);
+                }
+            }
+
+            se.staged_file = std::move(tmp_file);
+            se.from_cache = false;
+            staged.push_back(std::move(se));
+        }
+    } catch (...) {
+        cleanup_temps();
+        throw;
     }
+    return staged;
+}
+
+void PackageManager::commit_staged(const std::vector<StagedEntry>& staged) const {
+    auto read_bytes = [](const std::string& p) -> std::string {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) throw std::runtime_error("Failed to read staged package file: " + p);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
     fs::create_directories(cache_dir_);
     fs::create_directories(install_dir_);
-
-    std::string cached_file = (fs::path(cache_dir_) / (entry.name + "-" + entry.version + ".rex")).string();
-    std::string src = ver.source_path.empty() ? entry.source : ver.source_path;
-
-    if (!fs::exists(cached_file)) {
-        if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
-            DownloadOptions opts;
-            opts.expected_sha256 = entry.sha256;
-            DownloadResult dr = download_file(src, cached_file, opts);
-            if (!dr.ok) throw std::runtime_error("Failed downloading package '" + entry.name + "': " + dr.error);
-        } else {
-            if (!fs::exists(src)) throw std::runtime_error("Package source not found: " + src);
-            fs::copy_file(src, cached_file, fs::copy_options::overwrite_existing);
+    for (const auto& se : staged) {
+        std::string bytes = read_bytes(se.from_cache ? se.cached_file : se.staged_file);
+        if (!se.from_cache) {
+            platform::write_file_atomic(se.cached_file, bytes);
+            std::error_code ec;
+            fs::remove(se.staged_file, ec);
         }
+        fs::path pkg_dir = fs::path(install_dir_) / se.entry.name;
+        fs::create_directories(pkg_dir);
+        platform::write_file_atomic(pkg_dir / "lib.rex", bytes);
     }
-
-    if (!entry.sha256.empty()) {
-        std::string actual = sha256_file(cached_file);
-        if (actual != entry.sha256) {
-            fs::remove(cached_file);
-            throw std::runtime_error("SHA-256 verification failed for package '" + entry.name +
-                                     "': expected " + entry.sha256 + ", got " + actual);
-        }
-    }
-
-    fs::path pkg_dir = fs::path(install_dir_) / entry.name;
-    fs::create_directories(pkg_dir);
-    fs::copy_file(cached_file, pkg_dir / "lib.rex", fs::copy_options::overwrite_existing);
 }
 
 int PackageManager::cmd_init(const std::string& name) {
     fs::create_directories(project_dir_);
     fs::create_directories(fs::path(project_dir_) / "src");
     Manifest m;
-    m.name = name.empty() ? fs::path(fs::absolute(project_dir_)).filename().string() : name;
+    if (name.empty()) {
+        std::error_code ec;
+        fs::path abs = fs::weakly_canonical(fs::path(project_dir_), ec);
+        if (ec) abs = fs::absolute(fs::path(project_dir_), ec).lexically_normal();
+        std::string base = abs.filename().string();
+        if (base.empty() || base == "." || base == "..") {
+            base = abs.parent_path().filename().string();
+        }
+        if (base.empty() || base == "." || base == "..") {
+            base = "my_rex_app";
+        }
+        m.name = std::move(base);
+    } else {
+        m.name = name;
+    }
     if (!registry_dir_.empty()) m.registry = registry_dir_;
     write_manifest(m);
     fs::path main_rex = fs::path(project_dir_) / "src" / "main.rex";
@@ -427,15 +526,23 @@ int PackageManager::cmd_init(const std::string& name) {
 
 int PackageManager::cmd_add(const std::string& pkg, const std::string& constraint) {
     if (!is_safe_pkg_name(pkg)) throw std::runtime_error("Invalid package name: " + pkg);
-    Manifest m = read_manifest();
+    Manifest updated = read_manifest();
     auto reg = load_registry();
     if (!reg.count(pkg) || reg.at(pkg).empty()) {
         throw std::runtime_error("Package '" + pkg + "' not found in registry");
     }
-    m.deps[pkg] = constraint.empty() ? ("^" + reg.at(pkg).front().version) : constraint;
-    write_manifest(m);
-    std::cout << "Added " << pkg << " (" << m.deps[pkg] << ") to rex.toml\n";
-    return cmd_install();
+    updated.deps[pkg] = constraint.empty() ? ("^" + reg.at(pkg).front().version) : constraint;
+    auto lock = resolve_dependencies(updated, reg);
+    // Stage and verify all packages before touching rex.toml or rex.lock.
+    auto staged = stage_and_verify(lock);
+    commit_staged(staged);
+    write_lock(lock);
+    write_manifest(updated);
+    std::cout << "Added " << pkg << " (" << updated.deps[pkg] << ") to rex.toml\n";
+    for (const auto& entry : lock) {
+        std::cout << "Installed " << entry.name << " v" << entry.version << "\n";
+    }
+    return 0;
 }
 
 int PackageManager::cmd_remove(const std::string& pkg) {
@@ -476,15 +583,14 @@ int PackageManager::cmd_install() {
 
     if (!lock_valid) {
         lock = resolve_dependencies(m, reg);
-        write_lock(lock);
     }
 
+    auto staged = stage_and_verify(lock);
+    commit_staged(staged);
+    if (!lock_valid) {
+        write_lock(lock);
+    }
     for (const auto& entry : lock) {
-        RegistryPackageVersion ver;
-        ver.version = entry.version;
-        ver.sha256 = entry.sha256;
-        ver.source_path = entry.source;
-        install_entry(entry, ver);
         std::cout << "Installed " << entry.name << " v" << entry.version << "\n";
     }
     return 0;
@@ -494,13 +600,10 @@ int PackageManager::cmd_update() {
     Manifest m = read_manifest();
     auto reg = load_registry();
     auto lock = resolve_dependencies(m, reg);
+    auto staged = stage_and_verify(lock);
+    commit_staged(staged);
     write_lock(lock);
     for (const auto& entry : lock) {
-        RegistryPackageVersion ver;
-        ver.version = entry.version;
-        ver.sha256 = entry.sha256;
-        ver.source_path = entry.source;
-        install_entry(entry, ver);
         std::cout << "Updated " << entry.name << " v" << entry.version << "\n";
     }
     return 0;

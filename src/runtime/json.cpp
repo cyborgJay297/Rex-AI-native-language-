@@ -1,6 +1,7 @@
 #include "runtime/json.hpp"
 
 #include <cctype>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -100,16 +101,51 @@ private:
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
                     case 'u': {
-                        if (pos_ + 4 > src_.size()) throw std::runtime_error("JSON parse error: invalid \\u escape");
-                        unsigned int cp = std::stoul(src_.substr(pos_, 4), nullptr, 16);
-                        pos_ += 4;
+                        auto parse_hex4 = [&](size_t err_pos) -> uint32_t {
+                            if (pos_ + 4 > src_.size()) {
+                                throw std::runtime_error("JSON parse error: incomplete \\u escape at position " + std::to_string(err_pos));
+                            }
+                            uint32_t v = 0;
+                            for (int i = 0; i < 4; ++i) {
+                                unsigned char h = static_cast<unsigned char>(src_[pos_ + i]);
+                                if (!std::isxdigit(h)) {
+                                    throw std::runtime_error("JSON parse error: invalid \\u hex escape at position " + std::to_string(err_pos));
+                                }
+                                v <<= 4;
+                                if (h >= '0' && h <= '9') v |= static_cast<uint32_t>(h - '0');
+                                else if (h >= 'a' && h <= 'f') v |= static_cast<uint32_t>(h - 'a' + 10);
+                                else v |= static_cast<uint32_t>(h - 'A' + 10);
+                            }
+                            pos_ += 4;
+                            return v;
+                        };
+                        const size_t esc_pos = pos_ >= 2 ? pos_ - 2 : 0;
+                        uint32_t cp = parse_hex4(esc_pos);
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (pos_ + 2 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u') {
+                                throw std::runtime_error("JSON parse error: unpaired high surrogate at position " + std::to_string(esc_pos));
+                            }
+                            pos_ += 2;
+                            uint32_t lo = parse_hex4(esc_pos);
+                            if (lo < 0xDC00 || lo > 0xDFFF) {
+                                throw std::runtime_error("JSON parse error: invalid low surrogate at position " + std::to_string(esc_pos));
+                            }
+                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            throw std::runtime_error("JSON parse error: unpaired low surrogate at position " + std::to_string(esc_pos));
+                        }
                         if (cp < 0x80) {
                             out.push_back(static_cast<char>(cp));
                         } else if (cp < 0x800) {
                             out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
+                        } else if (cp < 0x10000) {
                             out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                         }
@@ -128,26 +164,51 @@ private:
         size_t start = pos_;
         bool is_float = false;
         if (src_[pos_] == '-') ++pos_;
+        size_t int_start = pos_;
         while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+        if (pos_ == int_start) {
+            throw std::runtime_error("JSON parse error: invalid number at position " + std::to_string(start));
+        }
         if (pos_ < src_.size() && src_[pos_] == '.') {
             is_float = true;
             ++pos_;
+            size_t frac_start = pos_;
             while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+            if (pos_ == frac_start) {
+                throw std::runtime_error("JSON parse error: invalid fractional number at position " + std::to_string(start));
+            }
         }
         if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
             is_float = true;
             ++pos_;
             if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
+            size_t exp_start = pos_;
             while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+            if (pos_ == exp_start) {
+                throw std::runtime_error("JSON parse error: invalid exponent at position " + std::to_string(start));
+            }
         }
         std::string num_str = src_.substr(start, pos_ - start);
-        if (is_float) {
-            return JsonValue(std::stod(num_str));
-        }
+        auto parse_double_checked = [&]() -> JsonValue {
+            try {
+                double d = std::stod(num_str);
+                if (!std::isfinite(d)) {
+                    throw std::runtime_error("JSON parse error: number out of range at position " + std::to_string(start));
+                }
+                return JsonValue(d);
+            } catch (const std::out_of_range&) {
+                throw std::runtime_error("JSON parse error: number out of range at position " + std::to_string(start));
+            } catch (const std::invalid_argument&) {
+                throw std::runtime_error("JSON parse error: invalid number at position " + std::to_string(start));
+            }
+        };
+        if (is_float) return parse_double_checked();
         try {
             return JsonValue(static_cast<int64_t>(std::stoll(num_str)));
-        } catch (...) {
-            return JsonValue(std::stod(num_str));
+        } catch (const std::out_of_range&) {
+            return parse_double_checked();
+        } catch (const std::invalid_argument&) {
+            throw std::runtime_error("JSON parse error: invalid number at position " + std::to_string(start));
         }
     }
 
@@ -218,7 +279,20 @@ void stringify_impl(const JsonValue& v, std::ostringstream& oss, int indent, int
     if (v.is_null()) { oss << "null"; return; }
     if (v.is_bool()) { oss << (std::get<bool>(v.data) ? "true" : "false"); return; }
     if (v.is_int()) { oss << std::get<int64_t>(v.data); return; }
-    if (v.is_double()) { oss << std::get<double>(v.data); return; }
+    if (v.is_double()) {
+        double d = std::get<double>(v.data);
+        if (!std::isfinite(d)) {
+            throw std::runtime_error("JSON stringify error: non-finite floating-point value");
+        }
+        std::ostringstream num;
+        num << d;
+        std::string s = num.str();
+        if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+            s += ".0";
+        }
+        oss << s;
+        return;
+    }
     if (v.is_string()) { write_escaped(oss, std::get<std::string>(v.data)); return; }
 
     auto pad = [&](int d) {

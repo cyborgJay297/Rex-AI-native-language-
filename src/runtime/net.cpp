@@ -1,6 +1,7 @@
 #include "runtime/net.hpp"
 
 #include "platform/platform.hpp"
+#include "version.hpp"
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -66,7 +67,44 @@ bool has_complete_content_length_response(const std::string& raw) {
     return content_length && raw.size() - (header_end + 4) == *content_length;
 }
 
+bool has_forbidden_url_char(const std::string& s) {
+    for (char c : s) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20 || uc == 0x7F) return true;
+    }
+    return false;
+}
+
+bool is_http_token(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc)) continue;
+        switch (c) {
+            case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+            case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+                continue;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+bool has_forbidden_header_value_char(const std::string& s) {
+    for (char c : s) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (c == '\r' || c == '\n' || c == '\0' || uc == 0x7F || (uc < 0x20 && c != '\t')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ParsedUrl parse_url(const std::string& raw) {
+    if (has_forbidden_url_char(raw)) {
+        throw std::runtime_error("Invalid URL: contains whitespace or control characters");
+    }
     ParsedUrl u;
     auto pos = raw.find("://");
     if (pos == std::string::npos) throw std::runtime_error("Invalid URL (missing scheme): " + raw);
@@ -86,7 +124,8 @@ ParsedUrl parse_url(const std::string& raw) {
         auto close_br = authority.find(']');
         if (close_br == std::string::npos) throw std::runtime_error("Invalid IPv6 host in URL: " + raw);
         u.host = authority.substr(1, close_br - 1);
-        if (close_br + 1 < authority.size() && authority[close_br + 1] == ':') {
+        if (close_br + 1 < authority.size()) {
+            if (authority[close_br + 1] != ':') throw std::runtime_error("Invalid authority in URL: " + raw);
             u.port = authority.substr(close_br + 2);
         }
     } else {
@@ -98,8 +137,15 @@ ParsedUrl parse_url(const std::string& raw) {
             u.host = authority;
         }
     }
+    if (u.host.empty()) throw std::runtime_error("Invalid URL (empty host): " + raw);
     if (u.port.empty()) {
         u.port = (u.scheme == "https") ? "443" : "80";
+    } else {
+        uint32_t port_num = 0;
+        const auto [end, ec] = std::from_chars(u.port.data(), u.port.data() + u.port.size(), port_num);
+        if (ec != std::errc{} || end != u.port.data() + u.port.size() || port_num == 0 || port_num > 65535) {
+            throw std::runtime_error("Invalid port in URL: '" + u.port + "'");
+        }
     }
     return u;
 }
@@ -201,6 +247,27 @@ std::string ssl_last_error() {
 }
 
 HttpResponse perform_single_http(const HttpRequest& req, const std::string& full_url) {
+    if (!is_http_token(req.method)) {
+        throw std::runtime_error("Invalid HTTP request method");
+    }
+    for (const auto& [k, v] : req.headers) {
+        if (!is_http_token(k)) {
+            throw std::runtime_error("Invalid HTTP header name");
+        }
+        if (has_forbidden_header_value_char(v)) {
+            throw std::runtime_error("Invalid HTTP header value for '" + k + "': contains forbidden control character or newline");
+        }
+        std::string lk = to_lower(k);
+        if (lk == "host") {
+            throw std::runtime_error("HTTP header 'Host' is derived from the request URL and cannot be overridden");
+        }
+        if (lk == "content-length") {
+            throw std::runtime_error("HTTP header 'Content-Length' is managed automatically and cannot be overridden");
+        }
+        if (lk == "transfer-encoding") {
+            throw std::runtime_error("HTTP header 'Transfer-Encoding' cannot be overridden on requests");
+        }
+    }
     ParsedUrl u = parse_url(full_url);
     int sock = connect_tcp(u.host, u.port, req.timeout_ms);
 
@@ -259,25 +326,21 @@ HttpResponse perform_single_http(const HttpRequest& req, const std::string& full
         // Build HTTP/1.1 request
         std::ostringstream req_ss;
         req_ss << req.method << " " << u.path_and_query << " HTTP/1.1\r\n";
-        bool has_host = false, has_conn = false, has_cl = false, has_ua = false;
+        bool has_conn = false, has_ua = false;
         for (const auto& [k, v] : req.headers) {
             std::string lk = to_lower(k);
-            if (lk == "host") has_host = true;
             if (lk == "connection") has_conn = true;
-            if (lk == "content-length") has_cl = true;
             if (lk == "user-agent") has_ua = true;
             req_ss << k << ": " << v << "\r\n";
         }
-        if (!has_host) {
-            req_ss << "Host: " << u.host;
-            if ((u.scheme == "http" && u.port != "80") || (u.scheme == "https" && u.port != "443")) {
-                req_ss << ":" << u.port;
-            }
-            req_ss << "\r\n";
+        req_ss << "Host: " << (u.host.find(':') != std::string::npos ? ("[" + u.host + "]") : u.host);
+        if ((u.scheme == "http" && u.port != "80") || (u.scheme == "https" && u.port != "443")) {
+            req_ss << ":" << u.port;
         }
-        if (!has_ua) req_ss << "User-Agent: REX/2.0.0\r\n";
+        req_ss << "\r\n";
+        if (!has_ua) req_ss << "User-Agent: REX/" << kRexVersion << "\r\n";
         if (!has_conn) req_ss << "Connection: close\r\n";
-        if (!req.body.empty() && !has_cl) {
+        if (!req.body.empty()) {
             req_ss << "Content-Length: " << req.body.size() << "\r\n";
         }
         req_ss << "\r\n";
@@ -535,12 +598,14 @@ HttpResponse http_request(const HttpRequest& req) {
             std::string next_url = resolve_redirect_url(loc_it->second, cur_url);
             ParsedUrl next = parse_url(next_url);
             if (!same_origin(base, next)) {
-                cur_req.headers.erase("Authorization");
-                cur_req.headers.erase("authorization");
-                cur_req.headers.erase("Proxy-Authorization");
-                cur_req.headers.erase("proxy-authorization");
-                cur_req.headers.erase("Cookie");
-                cur_req.headers.erase("cookie");
+                for (auto it = cur_req.headers.begin(); it != cur_req.headers.end(); ) {
+                    std::string lk = to_lower(it->first);
+                    if (lk == "authorization" || lk == "proxy-authorization" || lk == "cookie") {
+                        it = cur_req.headers.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
             }
             if (resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_req.method == "POST")) {
                 cur_req.method = "GET";

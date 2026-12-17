@@ -229,19 +229,29 @@ TensorPtr tensor_layer_norm(const TensorPtr& x_in, double eps) {
 TensorPtr tensor_masked_fill(const TensorPtr& x_in, const TensorPtr& mask_in, double val) {
     auto x = x_in->contiguous();
     auto mask = mask_in->contiguous();
-    if (x->shape != mask->shape) throw std::runtime_error("tensor_masked_fill: shape mismatch");
+    std::vector<int64_t> out_shape;
+    try {
+        out_shape = broadcast_shapes(x->shape, mask->shape);
+    } catch (const std::runtime_error&) {
+        throw std::runtime_error("tensor_masked_fill: mask shape is not broadcastable with tensor shape");
+    }
     bool req_grad = x->requires_grad && rex_grad_enabled() && dtype_is_float(x->dtype);
-    auto out = Tensor::zeros(x->shape, x->dtype, req_grad);
-    for (size_t i = 0; i < x->numel(); ++i) {
-        out->set_flat(i, (mask->get_flat(i) != 0.0) ? val : x->get_flat(i));
+    auto out = Tensor::zeros(out_shape, x->dtype, req_grad);
+    const size_t n = out->numel();
+    for (size_t i = 0; i < n; ++i) {
+        size_t ix = broadcast_flat_index(i, out_shape, out->strides, x);
+        size_t im = broadcast_flat_index(i, out_shape, out->strides, mask);
+        out->set_flat(i, (mask->get_flat(im) != 0.0) ? val : x->get_flat(ix));
     }
     if (req_grad) {
         auto node = std::make_shared<GradNode>();
         node->inputs = {x};
-        node->backward_fn = [x, mask](const TensorPtr& g) {
+        node->backward_fn = [x, mask, out_shape, out_strides = out->strides](const TensorPtr& g) {
             x->ensure_grad();
-            for (size_t i = 0; i < x->numel(); ++i) {
-                if (mask->get_flat(i) == 0.0) x->grad_add_flat(i, g->get_flat(i));
+            for (size_t i = 0; i < g->numel(); ++i) {
+                size_t ix = broadcast_flat_index(i, out_shape, out_strides, x);
+                size_t im = broadcast_flat_index(i, out_shape, out_strides, mask);
+                if (mask->get_flat(im) == 0.0) x->grad_add_flat(ix, g->get_flat(i));
             }
         };
         out->grad_node = std::move(node);

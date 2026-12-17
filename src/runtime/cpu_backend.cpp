@@ -351,198 +351,198 @@ double dot_f64_generic(const double* a, const double* b, size_t n) {
 #if defined(__x86_64__) || defined(_M_X64)
 __attribute__((target("sse2")))
 void add_f32_sse2(const float* a, const float* b, float* out, size_t n) {
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
+    const size_t vec_n = n & ~size_t(3);
+    for (size_t i = 0; i < vec_n; i += 4) {
         _mm_storeu_ps(out + i, _mm_add_ps(_mm_loadu_ps(a + i), _mm_loadu_ps(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] + b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] + b[i];
 }
 
 __attribute__((target("sse2")))
 void mul_f32_sse2(const float* a, const float* b, float* out, size_t n) {
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
+    const size_t vec_n = n & ~size_t(3);
+    for (size_t i = 0; i < vec_n; i += 4) {
         _mm_storeu_ps(out + i, _mm_mul_ps(_mm_loadu_ps(a + i), _mm_loadu_ps(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] * b[i];
 }
 
 __attribute__((target("sse2")))
 float dot_f32_sse2(const float* a, const float* b, size_t n) {
     __m128 acc = _mm_setzero_ps();
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
+    const size_t vec_n = n & ~size_t(3);
+    for (size_t i = 0; i < vec_n; i += 4) {
         acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(a + i), _mm_loadu_ps(b + i)));
     }
     alignas(16) float tmp[4];
     _mm_store_ps(tmp, acc);
     float sum = tmp[0] + tmp[1] + tmp[2] + tmp[3];
-    for (; i < n; ++i) sum += a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) sum += a[i] * b[i];
     return sum;
 }
 
 __attribute__((target("avx2,fma")))
 void add_f32_avx2(const float* a, const float* b, float* out, size_t n) {
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
+    const size_t vec_n = n & ~size_t(7);
+    for (size_t i = 0; i < vec_n; i += 8) {
         _mm256_storeu_ps(out + i, _mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] + b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] + b[i];
 }
 
 __attribute__((target("avx2,fma")))
 void mul_f32_avx2(const float* a, const float* b, float* out, size_t n) {
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
+    const size_t vec_n = n & ~size_t(7);
+    for (size_t i = 0; i < vec_n; i += 8) {
         _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] * b[i];
 }
 
 __attribute__((target("avx2,fma")))
 float dot_f32_avx2(const float* a, const float* b, size_t n) {
     __m256 acc = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
+    const size_t vec_n = n & ~size_t(7);
+    for (size_t i = 0; i < vec_n; i += 8) {
         acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
     }
     alignas(32) float tmp[8];
     _mm256_store_ps(tmp, acc);
     float sum = 0.0f;
     for (int j = 0; j < 8; ++j) sum += tmp[j];
-    for (; i < n; ++i) sum += a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) sum += a[i] * b[i];
     return sum;
 }
 
 __attribute__((target("avx2,fma")))
 void matmul_row_f32_avx2(const float* a_row, const float* b, float* c_row, size_t K, size_t N) {
     std::memset(c_row, 0, N * sizeof(float));
+    const size_t vec_n = N & ~size_t(7);
     for (size_t k = 0; k < K; ++k) {
         __m256 ak = _mm256_set1_ps(a_row[k]);
         const float* bk = b + k * N;
-        size_t j = 0;
-        for (; j + 8 <= N; j += 8) {
+        for (size_t j = 0; j < vec_n; j += 8) {
             __m256 cv = _mm256_loadu_ps(c_row + j);
             __m256 bv = _mm256_loadu_ps(bk + j);
             _mm256_storeu_ps(c_row + j, _mm256_fmadd_ps(ak, bv, cv));
         }
         float ak_s = a_row[k];
-        for (; j < N; ++j) c_row[j] += ak_s * bk[j];
+        for (size_t j = vec_n; j < N; ++j) c_row[j] += ak_s * bk[j];
     }
 }
 
 __attribute__((target("avx512f")))
 void add_f32_avx512(const float* a, const float* b, float* out, size_t n) {
-    size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
+    const size_t vec_n = n & ~size_t(15);
+    for (size_t i = 0; i < vec_n; i += 16) {
         _mm512_storeu_ps(out + i, _mm512_add_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] + b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] + b[i];
 }
 
 __attribute__((target("avx512f")))
 void mul_f32_avx512(const float* a, const float* b, float* out, size_t n) {
-    size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
+    const size_t vec_n = n & ~size_t(15);
+    for (size_t i = 0; i < vec_n; i += 16) {
         _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] * b[i];
 }
 
 __attribute__((target("avx512f")))
 float dot_f32_avx512(const float* a, const float* b, size_t n) {
     __m512 acc = _mm512_setzero_ps();
-    size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
+    const size_t vec_n = n & ~size_t(15);
+    for (size_t i = 0; i < vec_n; i += 16) {
         acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
     }
     alignas(64) float tmp[16];
     _mm512_store_ps(tmp, acc);
     float sum = 0.0f;
     for (int j = 0; j < 16; ++j) sum += tmp[j];
-    for (; i < n; ++i) sum += a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) sum += a[i] * b[i];
     return sum;
 }
 
 __attribute__((target("avx512f")))
 void matmul_row_f32_avx512(const float* a_row, const float* b, float* c_row, size_t K, size_t N) {
     std::memset(c_row, 0, N * sizeof(float));
+    const size_t vec_n = N & ~size_t(15);
     for (size_t k = 0; k < K; ++k) {
         __m512 ak = _mm512_set1_ps(a_row[k]);
         const float* bk = b + k * N;
-        size_t j = 0;
-        for (; j + 16 <= N; j += 16) {
+        for (size_t j = 0; j < vec_n; j += 16) {
             __m512 cv = _mm512_loadu_ps(c_row + j);
             __m512 bv = _mm512_loadu_ps(bk + j);
             _mm512_storeu_ps(c_row + j, _mm512_fmadd_ps(ak, bv, cv));
         }
         float ak_s = a_row[k];
-        for (; j < N; ++j) c_row[j] += ak_s * bk[j];
+        for (size_t j = vec_n; j < N; ++j) c_row[j] += ak_s * bk[j];
     }
 }
 
 __attribute__((target("avx2,fma")))
 void add_f64_avx2(const double* a, const double* b, double* out, size_t n) {
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
+    const size_t vec_n = n & ~size_t(3);
+    for (size_t i = 0; i < vec_n; i += 4) {
         _mm256_storeu_pd(out + i, _mm256_add_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] + b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] + b[i];
 }
 
 __attribute__((target("avx2,fma")))
 void mul_f64_avx2(const double* a, const double* b, double* out, size_t n) {
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
+    const size_t vec_n = n & ~size_t(3);
+    for (size_t i = 0; i < vec_n; i += 4) {
         _mm256_storeu_pd(out + i, _mm256_mul_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] * b[i];
 }
 
 __attribute__((target("avx2,fma")))
 double dot_f64_avx2(const double* a, const double* b, size_t n) {
     __m256d acc = _mm256_setzero_pd();
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
+    const size_t vec_n = n & ~size_t(3);
+    for (size_t i = 0; i < vec_n; i += 4) {
         acc = _mm256_fmadd_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i), acc);
     }
     alignas(32) double tmp[4];
     _mm256_store_pd(tmp, acc);
     double sum = tmp[0] + tmp[1] + tmp[2] + tmp[3];
-    for (; i < n; ++i) sum += a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) sum += a[i] * b[i];
     return sum;
 }
 
 __attribute__((target("avx512f")))
 void add_f64_avx512(const double* a, const double* b, double* out, size_t n) {
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
+    const size_t vec_n = n & ~size_t(7);
+    for (size_t i = 0; i < vec_n; i += 8) {
         _mm512_storeu_pd(out + i, _mm512_add_pd(_mm512_loadu_pd(a + i), _mm512_loadu_pd(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] + b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] + b[i];
 }
 
 __attribute__((target("avx512f")))
 void mul_f64_avx512(const double* a, const double* b, double* out, size_t n) {
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
+    const size_t vec_n = n & ~size_t(7);
+    for (size_t i = 0; i < vec_n; i += 8) {
         _mm512_storeu_pd(out + i, _mm512_mul_pd(_mm512_loadu_pd(a + i), _mm512_loadu_pd(b + i)));
     }
-    for (; i < n; ++i) out[i] = a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) out[i] = a[i] * b[i];
 }
 
 __attribute__((target("avx512f")))
 double dot_f64_avx512(const double* a, const double* b, size_t n) {
     __m512d acc = _mm512_setzero_pd();
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
+    const size_t vec_n = n & ~size_t(7);
+    for (size_t i = 0; i < vec_n; i += 8) {
         acc = _mm512_fmadd_pd(_mm512_loadu_pd(a + i), _mm512_loadu_pd(b + i), acc);
     }
     alignas(64) double tmp[8];
     _mm512_store_pd(tmp, acc);
     double sum = 0.0;
     for (int j = 0; j < 8; ++j) sum += tmp[j];
-    for (; i < n; ++i) sum += a[i] * b[i];
+    for (size_t i = vec_n; i < n; ++i) sum += a[i] * b[i];
     return sum;
 }
 #endif

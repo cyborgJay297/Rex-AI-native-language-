@@ -1,15 +1,18 @@
 #include "frontend/diagnostics.hpp"
 #include "frontend/module.hpp"
 #include "frontend/sema.hpp"
+#include "pkg/pkg_manager.hpp"
 #include "runtime/cpu_backend.hpp"
 #include "runtime/data_net_v4.hpp"
 #include "runtime/dataset.hpp"
 #include "runtime/ffi_onnx.hpp"
 #include "runtime/gpu.hpp"
 #include "runtime/interpreter.hpp"
+#include "runtime/json.hpp"
 #include "runtime/nn.hpp"
 #include "runtime/nn_v4.hpp"
 #include "runtime/tensor.hpp"
+#include "version.hpp"
 #include "vm/bytecode.hpp"
 #include "vm/compiler.hpp"
 #include "vm/vm.hpp"
@@ -983,5 +986,560 @@ void run_v4_tests(int& passed, int& failed) {
         check(r.ok && r.stdout_text == "42 7 [1, 1] [1, 1]\n" && fs::exists(onnx_path),
               "v4.0.0: C ABI FFI + Binary Protobuf ONNX export/import roundtrip");
         fs::remove_all(tmp);
+    }
+
+    // 13. v4.1.1 bug-hunt regressions (#1-#28)
+    {
+        // #1: structural equality on aggregates (both backends) + match + cycles
+        const std::string eq_src =
+            "let a = tensor_from([1.0, 2.0])\n"
+            "let b = tensor_from([1.0, 2.0])\n"
+            "let f32a = to_dtype(a, \"f32\")\n"
+            "let m = tensor_from([[1.0, 2.0], [3.0, 4.0]])\n"
+            "let mt = transpose(m)\n"
+            "let mt2 = tensor_from([[1.0, 3.0], [2.0, 4.0]])\n"
+            "print(a == b, a == a, a != b, a == f32a, mt == mt2, mt == m)\n"
+            "print([1, 2] == [1, 2], [1, 2] == [1, 3], {\"x\": 1} == {\"x\": 1}, {\"x\": 1} == {\"x\": 2})\n"
+            "print(none() == none(), some(5) == some(5), some(5) == none(), ok(1) == ok(1), ok(1) == err(1))\n"
+            "var cyc: map<str, any> = {\"k\": 1}\n"
+            "cyc[\"self\"] = cyc\n"
+            "var cyc2: map<str, any> = {\"k\": 1}\n"
+            "cyc2[\"self\"] = cyc2\n"
+            "print(cyc == cyc, cyc == cyc2)\n"
+            "cyc[\"self\"] = null\n"
+            "cyc2[\"self\"] = null\n";
+        const std::string eq_exp =
+            "true true false false true false\n"
+            "true false true false\n"
+            "true true false true false\n"
+            "true true\n";
+        auto eq_interp = run_rex_v4(eq_src, false);
+        auto eq_vm = run_rex_v4(eq_src, true);
+        check(eq_interp.ok && eq_interp.stdout_text == eq_exp,
+              "v4.1.1 #1: aggregate structural equality (interpreter)");
+        check(eq_vm.ok && eq_vm.stdout_text == eq_exp,
+              "v4.1.1 #1: aggregate structural equality (VM)");
+
+        auto match_agg = run_rex_v4(
+            "match [1, 2] {\n"
+            "  case [1, 3] => { print(\"no\") }\n"
+            "  case [1, 2] => { print(\"yes\") }\n"
+            "  case _ => { print(\"other\") }\n"
+            "}\n", false);
+        check(match_agg.ok && match_agg.stdout_text == "yes\n",
+              "v4.1.1 #1: match compares aggregate patterns structurally");
+
+        // #2: closures, escaping mutable state, loop capture, mutual recursion
+        const std::string closure_src =
+            "fn outer(x: i64) -> i64 {\n"
+            "  fn inner(y: i64) -> i64 { return y * x }\n"
+            "  return inner(3)\n"
+            "}\n"
+            "fn make() {\n"
+            "  var c = 0\n"
+            "  fn inc() -> i64 { c = c + 1\n return c }\n"
+            "  return inc\n"
+            "}\n"
+            "fn is_even(n: i64) -> bool { if n == 0 { return true }\n return is_odd(n - 1) }\n"
+            "fn is_odd(n: i64) -> bool { if n == 0 { return false }\n return is_even(n - 1) }\n"
+            "let inc1 = make()\n"
+            "let inc2 = make()\n"
+            "var fns = []\n"
+            "for i in range(0, 3) {\n"
+            "  fn f() -> i64 { return i }\n"
+            "  push(fns, f)\n"
+            "}\n"
+            "print(outer(7), inc1(), inc1(), inc2(), is_even(8), is_odd(8), fns[0](), fns[1](), fns[2]())\n";
+        const std::string closure_exp = "21 1 2 1 true false 0 1 2\n";
+        auto cl_interp = run_rex_v4(closure_src, false);
+        auto cl_vm = run_rex_v4(closure_src, true);
+        check(cl_interp.ok && cl_interp.stdout_text == closure_exp,
+              "v4.1.1 #2: closures and mutual recursion (interpreter)");
+        check(cl_vm.ok && cl_vm.stdout_text == closure_exp,
+              "v4.1.1 #2: closures and mutual recursion (VM)");
+
+        // #3: VM tensor-scalar arithmetic and unary negation parity
+        const std::string ts_src =
+            "let a = tensor_from([2.0, 4.0])\n"
+            "print(a + 1.0, 1.0 + a, a - 1.0, 10.0 - a, a * 2.0, 2.0 * a, a / 2.0, 8.0 / a, -a)\n";
+        auto ts_interp = run_rex_v4(ts_src, false);
+        auto ts_vm = run_rex_v4(ts_src, true);
+        check(ts_interp.ok && ts_vm.ok && ts_interp.stdout_text == ts_vm.stdout_text,
+              "v4.1.1 #3: VM tensor-scalar arithmetic and unary negation match interpreter");
+
+        // #4: checked integer tensor arithmetic
+        const std::vector<std::string> int_overflow_exprs = {
+            "tensor_from([100], \"i8\") * tensor_from([2], \"i8\")",
+            "tensor_from([127], \"i8\") + tensor_from([1], \"i8\")",
+            "tensor_from([1], \"u8\") - tensor_from([2], \"u8\")",
+            "-tensor_from([-128], \"i8\")",
+            "tensor_from([-128], \"i8\") / tensor_from([-1], \"i8\")",
+            "tensor_from([10], \"i8\") / tensor_from([0], \"i8\")",
+        };
+        bool all_overflow_rejected = true;
+        for (const auto& expr : int_overflow_exprs) {
+            if (run_rex_v4("print(" + expr + ")\n").ok) all_overflow_rejected = false;
+        }
+        auto int_ok = run_rex_v4("print(tensor_from([100], \"i8\") + tensor_from([27], \"i8\"))\n");
+        check(all_overflow_rejected && int_ok.ok && int_ok.stdout_text == "tensor<i8>[1](127)\n",
+              "v4.1.1 #4: integer tensor arithmetic rejects overflow/underflow/div-zero");
+
+        // #5: int + f16 promotes to f32/f64 instead of overflowing f16
+        auto promo = run_rex_v4(
+            "let s = tensor_from([1000000], \"i64\") + tensor_from([1.0], \"f16\")\n"
+            "let p = tensor_from([70000], \"i64\") * tensor_from([2.0], \"f16\")\n"
+            "let m = tensor_from([100], \"i32\") + tensor_from([1.5], \"f16\")\n"
+            "print(dtype(s), dtype(p), p, dtype(m), m)\n");
+        check(promo.ok && promo.stdout_text == "f64 f64 tensor<f64>[1](140000) f32 tensor<f32>[1](101.5)\n",
+              "v4.1.1 #5: int + f16 promotes without f16 overflow");
+
+        // #6 & #9: HTTP CRLF, Host, Content-Length, Transfer-Encoding, URL, WS validation
+        const std::vector<std::string> bad_net_calls = {
+            "http_get(\"http://127.0.0.1:9/\", {\"X-Test\": \"a\\r\\nX-Bad: 1\"})",
+            "http_get(\"http://127.0.0.1:9/\", {\"X-Bad\\r\\n\": \"1\"})",
+            "http_post(\"http://127.0.0.1:9/x\", {\"Content-Length\": \"0\"}, \"SECRET\")",
+            "http_post(\"http://127.0.0.1:9/x\", {\"Transfer-Encoding\": \"chunked\"}, \"0\\r\\n\\r\\n\")",
+            "http_get(\"http://127.0.0.1:9/\", {\"Host\": \"evil.example\"})",
+            "http_get(\"http://127.0.0.1:9/\", {\"host\": \"evil.example\"})",
+            "http_get(\"http://127.0.0.1:9/get\\r\\nX-Bad: 1\")",
+            "ws_connect(\"ws://127.0.0.1:9/ws\\r\\nX-Bad: 1\")",
+        };
+        bool all_net_rejected = true;
+        for (const auto& call : bad_net_calls) {
+            if (run_rex_v4("let r = " + call + "\n").ok) all_net_rejected = false;
+        }
+        check(all_net_rejected, "v4.1.1 #6/#9: HTTP/WS reject CRLF and forbidden framing/Host headers");
+
+        // Wire check for User-Agent (#20), Host, Content-Length, and cross-origin redirect stripping
+        {
+            int p1 = 0, p2 = 0;
+            int s1 = rex::platform::tcp_listen_loopback(&p1, 1);
+            int s2 = rex::platform::tcp_listen_loopback(&p2, 1);
+            std::string req1, req2;
+            if (s1 >= 0 && s2 >= 0) {
+                std::thread t1([s1, p2, &req1]() {
+                    int c = rex::platform::tcp_accept(s1, 5000);
+                    if (c >= 0) {
+                        rex::platform::set_socket_timeouts(c, 5000);
+                        char buf[4096];
+                        int64_t n = rex::platform::socket_recv(c, buf, sizeof(buf) - 1);
+                        if (n > 0) req1.assign(buf, static_cast<size_t>(n));
+                        std::string resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" +
+                                           std::to_string(p2) + "/dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        rex::platform::socket_send(c, resp.data(), resp.size());
+                        rex::platform::close_socket(c);
+                    }
+                    rex::platform::close_socket(s1);
+                });
+                std::thread t2([s2, &req2]() {
+                    int c = rex::platform::tcp_accept(s2, 5000);
+                    if (c >= 0) {
+                        rex::platform::set_socket_timeouts(c, 5000);
+                        char buf[4096];
+                        int64_t n = rex::platform::socket_recv(c, buf, sizeof(buf) - 1);
+                        if (n > 0) req2.assign(buf, static_cast<size_t>(n));
+                        const std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        rex::platform::socket_send(c, resp.data(), resp.size());
+                        rex::platform::close_socket(c);
+                    }
+                    rex::platform::close_socket(s2);
+                });
+                auto hr = run_rex_v4(
+                    "let r = http_get(\"http://127.0.0.1:" + std::to_string(p1) +
+                    "/src\", {\"authorization\": \"Bearer tok\", \"cOoKiE\": \"sid=1\", \"X-Keep\": \"yes\"})\n"
+                    "print(r[\"status\"], r[\"body\"])\n");
+                t1.join();
+                t2.join();
+                const std::string expected_ua = std::string("User-Agent: REX/") + rex::kRexVersion + "\r\n";
+                check(hr.ok && hr.stdout_text == "200 ok\n" &&
+                          req1.find(expected_ua) != std::string::npos &&
+                          req1.find("Host: 127.0.0.1:" + std::to_string(p1) + "\r\n") != std::string::npos &&
+                          req2.find("Bearer tok") == std::string::npos &&
+                          req2.find("sid=1") == std::string::npos &&
+                          req2.find("X-Keep: yes") != std::string::npos,
+                      "v4.1.1 #6/#9/#20: HTTP User-Agent, Host, and case-insensitive redirect header stripping");
+            }
+        }
+
+        // #7: ONNX rejects empty models and emits ValueInfoProto.type + producer_version + Conv ints
+        {
+            fs::path tmp = fs::temp_directory_path() / "rex_v41_onnx_reg";
+            fs::remove_all(tmp);
+            fs::create_directories(tmp);
+            auto empty_m = std::make_shared<rex::ModelValue>();
+            bool empty_rejected = false;
+            try {
+                rex::export_onnx_binary(empty_m, (tmp / "empty.onnx").string());
+            } catch (const std::runtime_error&) {
+                empty_rejected = true;
+            }
+            check(empty_rejected, "v4.1.1 #7: export_onnx_binary rejects empty models");
+
+            fs::path conv_path = tmp / "conv.onnx";
+            auto conv_r = run_rex_v4(
+                "let m = nn_sequential([layer_conv2d(1, 2, 3, 1, 1), layer_relu()])\n"
+                "export_onnx(m, " + rex_path_literal(conv_path.string()) + ")\n");
+            std::string raw;
+            if (fs::exists(conv_path)) {
+                std::ifstream f(conv_path, std::ios::binary);
+                raw.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            }
+            // AttributeProto: field 1 = "strides", field 8 (tag 0x40) = repeated int64, field 20 = INTS (7)
+            const std::string strides_attr = std::string("\x0a\x07strides\x40\x01\x40\x01\xa0\x01\x07", 16);
+            check(conv_r.ok &&
+                      raw.find(rex::kRexVersion) != std::string::npos &&
+                      raw.find("batch") != std::string::npos &&
+                      raw.find(strides_attr) != std::string::npos,
+                  "v4.1.1 #7/#20: ONNX export writes ValueInfo shapes, version, and Conv INTS field 8");
+            fs::remove_all(tmp);
+        }
+
+        // #8 & #8b: in-memory .rexc loading (no temp file) + validation
+        {
+            rex::DiagnosticEngine diags;
+            rex::ModuleLoader loader(diags);
+            fs::path tmp = fs::temp_directory_path() / "rex_v41_mem_rexc";
+            fs::remove_all(tmp);
+            fs::create_directories(tmp);
+            fs::path src = tmp / "cl.rex";
+            {
+                std::ofstream f(src);
+                f << "fn outer(x: i64) -> i64 {\n  fn inner(y: i64) -> i64 { return y + x }\n  return inner(5)\n}\nprint(outer(37))\n";
+            }
+            auto graph = loader.load_file(src.string());
+            rex::SemanticAnalyzer sema(diags);
+            sema.analyze_graph(graph);
+            rex::BytecodeCompiler comp;
+            auto bc = comp.compile_graph(graph);
+            auto bytes = rex::serialize_rexc(bc);
+            auto loaded = rex::load_rexc_from_memory(bytes.data(), bytes.size());
+            std::ostringstream out;
+            rex::BytecodeVM vm(out);
+            vm.execute(loaded);
+            bool bad_mem_rejected = false;
+            try {
+                auto corrupted = bytes;
+                corrupted[10] ^= 0x55;
+                (void)rex::load_rexc_from_memory(corrupted.data(), corrupted.size());
+            } catch (const std::runtime_error&) {
+                bad_mem_rejected = true;
+            }
+            check(!diags.has_errors() && out.str() == "42\n" && bad_mem_rejected,
+                  "v4.1.1 #8: serialize_rexc / load_rexc_from_memory round-trip and checksum check");
+            fs::remove_all(tmp);
+        }
+
+        // #10: train rejects unknown optimizer, loss, and config keys
+        const std::string ds_hdr =
+            "let ds = dataset_from(tensor_ones([4, 2]), tensor_zeros([4, 2]), [\"a\", \"b\"])\n"
+            "model M { layers { dense(2, 2) } }\n";
+        check(!run_rex_v4(ds_hdr + "train M using ds { optimizer: \"banana\", loss: \"mse\", epochs: 1, lr: 0.01 }\n").ok &&
+                  !run_rex_v4(ds_hdr + "train M using ds { optimizer: \"adam\", loss: \"cross-entropy\", epochs: 1, lr: 0.01 }\n").ok &&
+                  !run_rex_v4(ds_hdr + "train M using ds { optimizer: \"adam\", loss: \"mse\", epochs: 1, lr: 0.01, bogus: 1 }\n").ok,
+              "v4.1.1 #10: train rejects unknown optimizer, loss, and config keys");
+
+        // #11, #12, #19: PackageManager atomic add, directory-source rejection, init default name
+        {
+            fs::path tmp = fs::temp_directory_path() / "rex_v41_pkg_reg";
+            fs::remove_all(tmp);
+            fs::path reg = tmp / "reg";
+            fs::path app = tmp / "named_app";
+            fs::create_directories(reg / "pkgs" / "dirpkg");
+            fs::create_directories(app);
+            fs::path bad_pkg = reg / "pkgs" / "bad.rex";
+            { std::ofstream f(bad_pkg); f << "pub fn x() -> i64 { return 1 }\n"; }
+            auto json_esc = [](const std::string& s) {
+                std::string o;
+                for (char c : s) {
+                    if (c == '\\' || c == '"') o.push_back('\\');
+                    o.push_back(c);
+                }
+                return o;
+            };
+            {
+                std::ofstream f(reg / "index.json");
+                f << "{\n  \"packages\": {\n"
+                  << "    \"bad\": [{\"version\": \"1.0.0\", \"source\": \"" << json_esc(bad_pkg.string())
+                  << "\", \"sha256\": \"" << std::string(64, '0') << "\"}],\n"
+                  << "    \"dirp\": [{\"version\": \"1.0.0\", \"source\": \"" << json_esc((reg / "pkgs" / "dirpkg").string())
+                  << "\", \"sha256\": \"" << std::string(64, '0') << "\"}]\n"
+                  << "  }\n}\n";
+            }
+            rex::PackageManager pm(app.string(), reg.string());
+            std::ostringstream sink_out, sink_err;
+            auto* old_out = std::cout.rdbuf(sink_out.rdbuf());
+            auto* old_err = std::cerr.rdbuf(sink_err.rdbuf());
+            int rc_init = pm.cmd_init("");
+            auto read_all = [](const fs::path& p) {
+                std::ifstream f(p);
+                return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            };
+            const std::string toml0 = read_all(app / "rex.toml");
+            bool bad_failed = false;
+            std::string bad_err;
+            try {
+                bad_failed = (pm.cmd_add("bad") != 0);
+            } catch (const std::runtime_error& ex) {
+                bad_failed = true;
+                bad_err = ex.what();
+            }
+            const std::string toml1 = read_all(app / "rex.toml");
+            const bool lock_after_bad = fs::exists(app / "rex.lock");
+            bool dir_failed = false;
+            std::string dir_err;
+            try {
+                dir_failed = (pm.cmd_add("dirp") != 0);
+            } catch (const std::runtime_error& ex) {
+                dir_failed = true;
+                dir_err = ex.what();
+            }
+            const std::string toml2 = read_all(app / "rex.toml");
+            const bool lock_after_dir = fs::exists(app / "rex.lock");
+            std::cout.rdbuf(old_out);
+            std::cerr.rdbuf(old_err);
+            check(rc_init == 0 && toml0.find("name = \"named_app\"") != std::string::npos,
+                  "v4.1.1 #19: rex init with empty name derives directory basename");
+            check(bad_failed && bad_err.find("SHA-256") != std::string::npos && toml1 == toml0 && !lock_after_bad,
+                  "v4.1.1 #11: failed SHA-256 verification leaves rex.toml and rex.lock untouched");
+            check(dir_failed && toml2 == toml0 && !lock_after_dir &&
+                      dir_err.find("Invalid argument") == std::string::npos,
+                  "v4.1.1 #12: directory-valued package source rejected cleanly without mutating state");
+            fs::remove_all(tmp);
+        }
+
+        // #13: to_int range checking
+        check(!run_rex_v4("print(to_int(1e300))\n").ok &&
+                  !run_rex_v4("print(to_int(1e19))\n").ok &&
+                  !run_rex_v4("print(to_int(-1e300))\n").ok &&
+                  !run_rex_v4("print(to_int(9223372036854775808.0))\n").ok,
+              "v4.1.1 #13: to_int rejects out-of-range doubles");
+        auto ti_ok = run_rex_v4("print(to_int(42.9), to_int(-42.9))\n");
+        check(ti_ok.ok && ti_ok.stdout_text == "42 -42\n",
+              "v4.1.1 #13: to_int accepts in-range doubles");
+
+        // #14: JSON surrogate pairs and lone surrogate rejection
+        auto sp = rex::JsonValue::parse("\"\\ud83d\\ude00\"");
+        check(sp.is_string() && std::get<std::string>(sp.data) == "\xF0\x9F\x98\x80",
+              "v4.1.1 #14: JSON surrogate pair decodes to valid 4-byte UTF-8");
+        bool bad_surr_rejected = true;
+        for (const char* s : {"\"\\ud800\"", "\"\\udc00\"", "\"\\ud83d\\u0041\""}) {
+            bool threw = false;
+            try { (void)rex::JsonValue::parse(s); } catch (const std::runtime_error&) { threw = true; }
+            if (!threw) bad_surr_rejected = false;
+        }
+        check(bad_surr_rejected, "v4.1.1 #14: JSON rejects lone/mismatched surrogates");
+
+        // #15: debugger hits breakpoint inside function repeatedly and rejects invalid lines
+        {
+            fs::path tmp = fs::temp_directory_path() / "rex_v41_dbg_reg.rex";
+            {
+                std::ofstream f(tmp);
+                f << "fn dbl(x: i64) -> i64 {\n"
+                     "  return x * 2\n"
+                     "}\n"
+                     "print(dbl(3), dbl(5))\n";
+            }
+            rex::DiagnosticEngine diags;
+            rex::ModuleLoader loader(diags);
+            auto graph = loader.load_file(tmp.string());
+            rex::SemanticAnalyzer sema(diags);
+            sema.analyze_graph(graph);
+            rex::BytecodeCompiler comp;
+            auto bc = comp.compile_graph(graph);
+            std::ostringstream prog_out, dbg_out;
+            std::istringstream dbg_in("b 9999\nb 2\nc\np x\nbt\nc\np x\nc\n");
+            rex::BytecodeVM vm(prog_out);
+            vm.execute_debug(bc, dbg_in, dbg_out);
+            const std::string ds = dbg_out.str();
+            check(prog_out.str() == "6 10\n" &&
+                      ds.find("no executable code at line 9999") != std::string::npos &&
+                      ds.find("x = 3") != std::string::npos &&
+                      ds.find("x = 5") != std::string::npos &&
+                      ds.find("dbl") != std::string::npos,
+                  "v4.1.1 #15: debugger hits function breakpoints repeatedly and validates lines");
+            fs::remove(tmp);
+        }
+
+        // #16: default recursion limit parity (64)
+        check(rex::Interpreter::kDefaultMaxCallDepth == 64 &&
+                  rex::BytecodeVM::kDefaultMaxCallDepth == 64,
+              "v4.1.1 #16: interpreter and VM share default call depth 64");
+        const std::string rec63 = "fn d(n: i64) -> i64 { if n == 0 { return 0 }\n return d(n - 1) }\nprint(d(63))\n";
+        const std::string rec64 = "fn d(n: i64) -> i64 { if n == 0 { return 0 }\n return d(n - 1) }\nprint(d(64))\n";
+        check(run_rex_v4(rec63, false).ok && run_rex_v4(rec63, true).ok &&
+                  !run_rex_v4(rec64, false).ok && !run_rex_v4(rec64, true).ok,
+              "v4.1.1 #16: exact recursion depth boundary matches between interpreter and VM");
+
+        // #20: unified version constant
+        check(std::string(rex::kRexVersion) == "4.1.1", "v4.1.1 #20: unified kRexVersion");
+
+        // #21 & #23: tensor dtype annotations + bool tensor_from
+        auto dt_r = run_rex_v4(
+            "let t1: tensor<u8>[2] = tensor_from([1, 2], \"u8\")\n"
+            "let t2: tensor<i16>[2] = tensor_from([1, 2], \"i16\")\n"
+            "let t3: tensor<u16>[2] = tensor_from([1, 2], \"u16\")\n"
+            "let t4: tensor<u32>[2] = tensor_from([1, 2], \"u32\")\n"
+            "let t5: tensor<u64>[2] = tensor_from([1, 2], \"u64\")\n"
+            "let t6: tensor<bool>[2] = tensor_from([true, false])\n"
+            "print(dtype(t1), dtype(t2), dtype(t3), dtype(t4), dtype(t5), dtype(t6))\n");
+        auto dt_bad = run_rex_v4("let t: tensor<bogus>[2] = tensor_from([1, 2])\n");
+        check(dt_r.ok && dt_r.stdout_text == "u8 i16 u16 u32 u64 bool\n" &&
+                  !dt_bad.ok && dt_bad.diags_text.find("u8") != std::string::npos &&
+                  dt_bad.diags_text.find("bool") != std::string::npos,
+              "v4.1.1 #21/#23: expanded tensor dtype annotations, E2006 message, and bool tensor_from");
+
+        // #22: Result/Option annotations + method-call hint
+        auto ro_ok = run_rex_v4(
+            "let r: Result<i64, str> = ok(5)\n"
+            "let o: Option<i64> = some(3)\n"
+            "let n: Option<i64> = none()\n"
+            "print(unwrap(r), unwrap(o), unwrap_or(n, 9), is_ok(r), is_none(n))\n");
+        auto ro_sema = run_rex_v4("let r = ok(5)\nprint(r.unwrap())\n");
+        auto ro_rt_i = run_rex_v4("fn id(x) { return x }\nlet r = id(ok(5))\nprint(r.unwrap())\n", false);
+        auto ro_rt_v = run_rex_v4("fn id(x) { return x }\nlet r = id(ok(5))\nprint(r.unwrap())\n", true);
+        check(ro_ok.ok && ro_ok.stdout_text == "5 3 9 true true\n" &&
+                  !ro_sema.ok && ro_sema.diags_text.find("unwrap(") != std::string::npos &&
+                  !ro_rt_i.ok && ro_rt_i.diags_text.find("unwrap(") != std::string::npos &&
+                  !ro_rt_v.ok && ro_rt_v.diags_text.find("unwrap(") != std::string::npos,
+              "v4.1.1 #22: Result/Option annotations and .unwrap() hint");
+
+        // #24: JSON Option/Result serialization & float .0
+        auto js_r = run_rex_v4(
+            "print(json_stringify({\"a\": 1.0}))\n"
+            "print(json_stringify(none()))\n"
+            "print(json_stringify(some(3)))\n"
+            "print(json_stringify(ok(5)))\n"
+            "print(json_stringify(err(\"bad\")))\n"
+            "print(json_stringify([1, 2.5, 0.0]))\n");
+        check(js_r.ok && js_r.stdout_text == "{\"a\":1.0}\nnull\n3\n{\"ok\":5}\n{\"err\":\"bad\"}\n[1,2.5,0.0]\n" &&
+                  rex::JsonValue::parse("1.0").is_double() && rex::JsonValue::parse("1").is_int(),
+              "v4.1.1 #24: JSON serializes floats with .0 and Option/Result without _kind");
+
+        // #25: JSON number overflow message
+        std::string j_err;
+        try { (void)rex::JsonValue::parse("1e400"); } catch (const std::runtime_error& ex) { j_err = ex.what(); }
+        check(j_err.find("out of range") != std::string::npos && j_err != "stod",
+              "v4.1.1 #25: json_parse overflow produces clear diagnostic");
+
+        // #26: const reassignment diagnostic
+        auto const_r = run_rex_v4("const C: i64 = 5\nC = 6\n");
+        check(!const_r.ok && const_r.diags_text.find("'const'") != std::string::npos &&
+                  const_r.diags_text.find("'let'") == std::string::npos,
+              "v4.1.1 #26: const reassignment diagnostic names 'const'");
+
+        // #28: masked_fill broadcast + range() cap
+        auto mf = run_rex_v4(
+            "let t = tensor_from([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])\n"
+            "let m = tensor_from([true, false, true])\n"
+            "let r = masked_fill(t, m, -1.0)\n"
+            "print(r == tensor_from([[-1.0, 2.0, -1.0], [-1.0, 5.0, -1.0]]))\n");
+        auto rng = run_rex_v4("print(len(range(0, 100000000)))\n");
+        check(mf.ok && mf.stdout_text == "true\n" &&
+                  !rng.ok && rng.diags_text.find("range(") != std::string::npos &&
+                  rng.diags_text.find("bad_alloc") == std::string::npos,
+              "v4.1.1 #28: masked_fill broadcasts mask and range() rejects huge allocations cleanly");
+
+        // CLI regressions for #8, #8b, #16, #18, #27
+        if (!rex_cli.empty()) {
+            fs::path tmp = fs::temp_directory_path() / "rex_v41_cli_reg";
+            fs::remove_all(tmp);
+            fs::create_directories(tmp);
+            rex::platform::ProcessOptions quiet{true};
+            const std::string ext = (cmp_os() == rex::platform::OsKind::Windows) ? ".exe" : "";
+
+            // #8 & #8b: closure native binary works without valid TMPDIR; runtime error exits 1 (not signalled)
+            fs::path cl_src = tmp / "cl.rex";
+            fs::path cl_bin = tmp / ("cl_bin" + ext);
+            {
+                std::ofstream f(cl_src);
+                f << "fn outer(x: i64) -> i64 {\n  fn inner(y: i64) -> i64 { return y * x }\n  return inner(3)\n}\n"
+                     "print(outer(7))\n";
+            }
+            auto b_cl = rex::platform::run_process({rex_cli.string(), "build", cl_src.string(), cl_bin.string()}, "", quiet);
+            bool cl_ran_ok = false;
+            if (b_cl.exited && b_cl.exit_code == 0) {
+                auto orig_tmp = rex::platform::get_env("TMPDIR");
+                rex::platform::set_env("TMPDIR", (tmp / "nonexistent_tmp").string());
+                auto rr = rex::platform::run_process({cl_bin.string()}, "", quiet);
+                if (orig_tmp) {
+                    rex::platform::set_env("TMPDIR", *orig_tmp);
+                } else {
+#ifdef _WIN32
+                    rex::platform::set_env("TMPDIR", "");
+#else
+                    ::unsetenv("TMPDIR");
+#endif
+                }
+                cl_ran_ok = rr.exited && !rr.signalled && rr.exit_code == 0;
+            }
+            check(cl_ran_ok, "v4.1.1 #8: native binary executes closure with missing TMPDIR");
+
+            fs::path d0_src = tmp / "d0.rex";
+            fs::path d0_bin = tmp / ("d0_bin" + ext);
+            { std::ofstream f(d0_src); f << "fn f(a: i64, b: i64) -> i64 { return a / b }\nprint(f(1, 0))\n"; }
+            auto b_d0 = rex::platform::run_process({rex_cli.string(), "build", d0_src.string(), d0_bin.string()}, "", quiet);
+            bool d0_clean = false;
+            if (b_d0.exited && b_d0.exit_code == 0) {
+                auto rr = rex::platform::run_process({d0_bin.string()}, "", quiet);
+                d0_clean = rr.exited && !rr.signalled && rr.exit_code == 1;
+            }
+            check(d0_clean, "v4.1.1 #8b: native binary catches runtime error and exits 1 without aborting");
+
+            fs::path mod_a = tmp / "mod_a.rex";
+            fs::path imp_src = tmp / "imp.rex";
+            { std::ofstream f(mod_a); f << "pub fn hi() -> i64 { return 1 }\n"; }
+            { std::ofstream f(imp_src); f << "import \"mod_a.rex\" as m\nprint(m.hi())\n"; }
+            auto b_imp = rex::platform::run_process({rex_cli.string(), "build", imp_src.string(), (tmp / ("imp_bin" + ext)).string()}, "", quiet);
+            check(b_imp.exited && b_imp.exit_code != 0,
+                  "v4.1.1 #8b: rex build rejects unsupported aliased import at build time");
+
+            // #16: --max-depth honored by rex vm before and after path
+            fs::path rec_src = tmp / "rec100.rex";
+            fs::path rec_bc = tmp / "rec100.rexc";
+            { std::ofstream f(rec_src); f << "fn d(n: i64) -> i64 { if n == 0 { return 0 }\n return d(n - 1) }\nprint(d(100))\n"; }
+            auto c_rec = rex::platform::run_process({rex_cli.string(), "compile", rec_src.string(), rec_bc.string()}, "", quiet);
+            auto vm_def = rex::platform::run_process({rex_cli.string(), "vm", rec_bc.string()}, "", quiet);
+            auto vm_200 = rex::platform::run_process({rex_cli.string(), "vm", "--max-depth", "200", rec_bc.string()}, "", quiet);
+            auto vm_200_post = rex::platform::run_process({rex_cli.string(), "vm", rec_bc.string(), "--max-depth=200"}, "", quiet);
+            auto vm_bad = rex::platform::run_process({rex_cli.string(), "vm", "--max-depth", "0", rec_bc.string()}, "", quiet);
+            check(c_rec.exited && c_rec.exit_code == 0 &&
+                      vm_def.exited && vm_def.exit_code != 0 &&
+                      vm_200.exited && vm_200.exit_code == 0 &&
+                      vm_200_post.exited && vm_200_post.exit_code == 0 &&
+                      vm_bad.exited && vm_bad.exit_code == 2,
+                  "v4.1.1 #16: CLI rex vm enforces --max-depth before and after path");
+
+            // #18: directories rejected across file-taking CLI commands
+            bool all_dirs_rejected = true;
+            for (const char* sub : {"run", "check", "doc", "fmt", "vm", "debug", "lint", "profile"}) {
+                auto rr = rex::platform::run_process({rex_cli.string(), sub, tmp.string()}, "", quiet);
+                if (!rr.exited || rr.exit_code == 0) all_dirs_rejected = false;
+            }
+            for (const char* sub : {"compile", "build"}) {
+                auto rr = rex::platform::run_process({rex_cli.string(), sub, tmp.string(), (tmp / "out_x").string()}, "", quiet);
+                if (!rr.exited || rr.exit_code == 0) all_dirs_rejected = false;
+            }
+            fs::create_directories(tmp / "rex.toml");
+            auto pub_dir = rex::platform::run_process({rex_cli.string(), "publish"}, tmp.string(), quiet);
+            if (!pub_dir.exited || pub_dir.exit_code == 0) all_dirs_rejected = false;
+            check(all_dirs_rejected, "v4.1.1 #18: CLI commands reject directory inputs");
+
+            // #27: REX_CXX override honored
+            auto orig_cxx = rex::platform::get_env("REX_CXX");
+            rex::platform::set_env("REX_CXX", (tmp / "missing_cxx").string());
+            auto b_cxx = rex::platform::run_process({rex_cli.string(), "build", cl_src.string(), (tmp / ("cxx_bin" + ext)).string()}, "", quiet);
+            if (orig_cxx) {
+                rex::platform::set_env("REX_CXX", *orig_cxx);
+            } else {
+#ifdef _WIN32
+                rex::platform::set_env("REX_CXX", "");
+#else
+                ::unsetenv("REX_CXX");
+#endif
+            }
+            check(b_cxx.exited && b_cxx.exit_code != 0, "v4.1.1 #27: rex build honors REX_CXX");
+
+            fs::remove_all(tmp);
+        }
     }
 }
