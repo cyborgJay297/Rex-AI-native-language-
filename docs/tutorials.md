@@ -127,7 +127,7 @@ odd sum: 16
 two-three
 ```
 
-See [`examples/language_features.rex`](../examples/language_features.rex) for more.
+See [`examples/01_basics/language_features.rex`](../examples/01_basics/language_features.rex) for more.
 
 ---
 
@@ -358,7 +358,7 @@ promoted: f64 tensor<f64>[1](1e+06)
 overflow caught: Integer overflow/underflow for tensor dtype 'i8'
 ```
 
-Also see [`examples/tensors_autograd.rex`](../examples/tensors_autograd.rex).
+Also see [`examples/03_tensors_and_ml/tensors_autograd.rex`](../examples/03_tensors_and_ml/tensors_autograd.rex).
 
 ---
 
@@ -417,19 +417,19 @@ REX gives you two ways to train: a **manual loop** for full control, and a **dec
 Run the bundled XOR example:
 
 ```bash
-rex run examples/train_xor.rex
+rex run examples/03_tensors_and_ml/train_xor.rex
 ```
 
 It declares `model XorNet { layers { dense(2, 8) tanh() dense(8, 1) sigmoid() } }`, loops `opt_zero_grad` → `forward` → `mse_loss` → `backward` → `step` with `adam`, saves the trained weights to `rex_xor_example.rexm` via `save_model`, reloads them with `load_model`, and predicts with `infer`.
 
 ### Part B: Declarative `train` on a CSV dataset
 
-Save as `lesson8.rex` (run from the repo root so `examples/iris_mini.csv` resolves):
+Save as `lesson8.rex` (run from the repo root so `examples/data/iris_mini.csv` resolves):
 
 ```rex
 seed_rng(42)
 
-let raw = dataset_load_csv("examples/iris_mini.csv")
+let raw = dataset_load_csv("examples/data/iris_mini.csv")
 let norm = dataset_normalize(raw)
 let splits = dataset_split(norm, 0.75, 42)
 let train_ds = splits[0]
@@ -461,9 +461,9 @@ Run `rex run lesson8.rex` (invalid `optimizer`/`loss` values or unknown keys are
 **Explore more bundled ML examples:**
 
 ```bash
-rex run examples/train_iris.rex                 # 150-row Iris CSV (deterministic single split)
-rex run examples/v2_cnn_ml.rex                  # Conv2D, GELU, MaxPool2D, attention, LR schedule
-rex run examples/v4_transformer_attention.rex   # positional_encoding + multi_head_attention
+rex run examples/03_tensors_and_ml/train_iris.rex                 # 150-row Iris CSV (deterministic single split)
+rex run examples/03_tensors_and_ml/cnn_and_schedulers.rex         # Conv2D, GELU, MaxPool2D, attention, LR schedule
+rex run examples/03_tensors_and_ml/transformer_attention.rex      # positional_encoding + multi_head_attention
 ```
 
 *(Note: `train_iris.rex` writes a model file into the current directory; its accuracy reflects one small deterministic split, not a general benchmark.)*
@@ -474,10 +474,10 @@ rex run examples/v4_transformer_attention.rex   # positional_encoding + multi_he
 
 ### Splitting code into modules
 
-Inspect [`examples/modules/math_ops.rex`](../examples/modules/math_ops.rex) and [`examples/modules/main.rex`](../examples/modules/main.rex), then run:
+Inspect [`examples/02_modules/math_ops.rex`](../examples/02_modules/math_ops.rex) and [`examples/02_modules/main.rex`](../examples/02_modules/main.rex), then run:
 
 ```bash
-rex run examples/modules/main.rex
+rex run examples/02_modules/main.rex
 ```
 
 Use `import "math_ops.rex"` to import declarations into the current scope (works in both interpreter and VM), or `import "math_ops.rex" as math` to namespace them under `math` (interpreter only).
@@ -508,7 +508,7 @@ When using a local registry (`REX_REGISTRY=/path/to/registry` containing `index.
 ### 1. Compile and run on the VM
 
 ```bash
-rex compile examples/pipeline.rex pipeline.rexc
+rex compile examples/01_basics/pipeline.rex pipeline.rexc
 rex vm pipeline.rexc
 ```
 
@@ -516,10 +516,10 @@ rex vm pipeline.rexc
 
 ### 2. Debug inside a function
 
-Launch the interactive debugger on `examples/pipeline.rex`:
+Launch the interactive debugger on `examples/01_basics/pipeline.rex`:
 
 ```bash
-rex debug examples/pipeline.rex
+rex debug examples/01_basics/pipeline.rex
 ```
 
 Inside the prompt:
@@ -567,7 +567,7 @@ The generated binary embeds the `.rexc` bytes and loads them directly from memor
 ### 4. Profile execution
 
 ```bash
-rex profile examples/pipeline.rex
+rex profile examples/01_basics/pipeline.rex
 ```
 
 ---
@@ -618,7 +618,7 @@ sess = ort.InferenceSession("/tmp/rex_lesson11.onnx")
 print(sess.run(None, {"input": np.ones((1, 4), dtype=np.float32)})[0])
 ```
 
-See [ONNX Compatibility](onnx_compatibility.md) for the exact export/import operator table (and [`examples/v4_bytecode_simd_concurrency.rex`](../examples/v4_bytecode_simd_concurrency.rex) for channels, atomics, and `cpu_info`).
+See [ONNX Compatibility](onnx_compatibility.md) for the exact export/import operator table (and [`examples/05_vm_and_systems/bytecode_simd_concurrency.rex`](../examples/05_vm_and_systems/bytecode_simd_concurrency.rex) for channels, atomics, and `cpu_info`).
 
 ---
 
@@ -628,4 +628,4 @@ See [ONNX Compatibility](onnx_compatibility.md) for the exact export/import oper
 - [Language Specification](language_spec.md) — concise rules for types, equality, JSON, and execution modes
 - [ONNX Compatibility](onnx_compatibility.md) — supported ONNX ops and limits
 - [Status and Maturity](status.md) — honest breakdown of implemented vs. partial vs. planned features
-- [`examples/`](../examples/) — full collection of runnable `.rex` programs
+- [`examples/`](../examples/README.md) — organized runnable `.rex` programs, reusable modules, and playground

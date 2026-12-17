@@ -1542,4 +1542,307 @@ void run_v4_tests(int& passed, int& failed) {
             fs::remove_all(tmp);
         }
     }
+
+    // 14. ONNX import improvements (transB, alpha/beta, float_data, MatMul+Add, validation)
+    {
+        fs::path tmp = fs::temp_directory_path() / "rex_v41_onnx_import";
+        fs::remove_all(tmp);
+        fs::create_directories(tmp);
+
+        using Bytes = std::vector<uint8_t>;
+        auto varint = [](Bytes& out, uint64_t v) {
+            while (v >= 0x80) {
+                out.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u));
+                v >>= 7;
+            }
+            out.push_back(static_cast<uint8_t>(v));
+        };
+        auto tag = [&](Bytes& out, uint32_t f, uint8_t w) { varint(out, (static_cast<uint64_t>(f) << 3) | w); };
+        auto f_i64 = [&](Bytes& out, uint32_t f, int64_t v) { tag(out, f, 0); varint(out, static_cast<uint64_t>(v)); };
+        auto f_bytes = [&](Bytes& out, uint32_t f, const Bytes& b) {
+            tag(out, f, 2);
+            varint(out, b.size());
+            out.insert(out.end(), b.begin(), b.end());
+        };
+        auto f_str = [&](Bytes& out, uint32_t f, const std::string& s) {
+            tag(out, f, 2);
+            varint(out, s.size());
+            out.insert(out.end(), s.begin(), s.end());
+        };
+        auto f_f32_le = [](Bytes& out, float v) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(float));
+            out.push_back(static_cast<uint8_t>(bits & 0xFFu));
+            out.push_back(static_cast<uint8_t>((bits >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((bits >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((bits >> 24) & 0xFFu));
+        };
+        auto f_f32 = [&](Bytes& out, uint32_t f, float v) { tag(out, f, 5); f_f32_le(out, v); };
+        auto attr_i = [&](const std::string& name, int64_t v) {
+            Bytes a;
+            f_str(a, 1, name);
+            f_i64(a, 3, v);
+            f_i64(a, 20, 2);
+            return a;
+        };
+        auto attr_f = [&](const std::string& name, float v, bool omit_zero = false) {
+            Bytes a;
+            f_str(a, 1, name);
+            if (!omit_zero || v != 0.0f) f_f32(a, 2, v);
+            f_i64(a, 20, 1);
+            return a;
+        };
+        auto mk_tensor = [&](const std::string& name, const std::vector<int64_t>& dims,
+                             const std::vector<float>& vals, int mode, int64_t dtype = 1) {
+            // mode: 0 = raw_data, 1 = packed float_data, 2 = unpacked float_data
+            Bytes t;
+            for (int64_t d : dims) f_i64(t, 1, d);
+            f_i64(t, 2, dtype);
+            f_str(t, 8, name);
+            if (mode == 0) {
+                Bytes raw;
+                for (float v : vals) f_f32_le(raw, v);
+                f_bytes(t, 9, raw);
+            } else if (mode == 1) {
+                Bytes packed;
+                for (float v : vals) f_f32_le(packed, v);
+                f_bytes(t, 4, packed);
+            } else {
+                for (float v : vals) f_f32(t, 4, v);
+            }
+            return t;
+        };
+        auto mk_vi = [&](const std::string& name, int64_t elem_type = 1, int rank = 2) {
+            Bytes vi;
+            f_str(vi, 1, name);
+            Bytes tt;
+            f_i64(tt, 1, elem_type);
+            if (rank >= 0) {
+                Bytes sh;
+                for (int i = 0; i < rank; ++i) {
+                    Bytes dm;
+                    f_str(dm, 2, "d");
+                    f_bytes(sh, 1, dm);
+                }
+                f_bytes(tt, 2, sh);
+            }
+            Bytes tp;
+            f_bytes(tp, 1, tt);
+            f_bytes(vi, 2, tp);
+            return vi;
+        };
+        auto mk_node = [&](const std::string& op, const std::vector<std::string>& ins,
+                           const std::vector<std::string>& outs, const std::vector<Bytes>& attrs = {}) {
+            Bytes n;
+            for (const auto& s : ins) f_str(n, 1, s);
+            for (const auto& s : outs) f_str(n, 2, s);
+            f_str(n, 4, op);
+            for (const auto& a : attrs) f_bytes(n, 5, a);
+            return n;
+        };
+        auto write_model = [&](const std::string& fname, const Bytes& graph) {
+            Bytes m;
+            f_i64(m, 1, 8);
+            f_bytes(m, 7, graph);
+            fs::path p = tmp / fname;
+            std::ofstream out(p, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(m.data()), static_cast<std::streamsize>(m.size()));
+            return p;
+        };
+        auto throws_import = [&](const std::string& fname, const Bytes& graph) {
+            auto p = write_model(fname, graph);
+            try {
+                (void)rex::import_onnx_binary(p.string());
+                return false;
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+        };
+        auto near = [](double a, double b) { return std::fabs(a - b) < 1e-5; };
+
+        // 14a: Gemm transB=1, alpha=0.5, beta=2.0, packed float_data weight, unpacked float_data 1D bias, IR<4 dup input
+        {
+            Bytes g;
+            f_str(g, 2, "gemm_transb");
+            f_bytes(g, 11, mk_vi("x"));
+            f_bytes(g, 11, mk_vi("W")); // duplicated initializer (IR < 4)
+            f_bytes(g, 12, mk_vi("y"));
+            // W [out=3, in=2] = [[1, 2], [3, 4], [-1, 5]], b [3] = [0.5, -1.0, 2.0]
+            f_bytes(g, 5, mk_tensor("W", {3, 2}, {1, 2, 3, 4, -1, 5}, 1));
+            f_bytes(g, 5, mk_tensor("b", {3}, {0.5f, -1.0f, 2.0f}, 2));
+            f_bytes(g, 1, mk_node("Gemm", {"x", "W", "b"}, {"y"},
+                                  {attr_i("transB", 1), attr_f("alpha", 0.5f), attr_f("beta", 2.0f)}));
+            auto m = rex::import_onnx_binary(write_model("gemm_tb.onnx", g).string());
+            auto x = rex::Tensor::from_flat({1, 2}, {2.0, -3.0}, rex::DType::F32, false);
+            auto y = m->forward(x);
+            // x @ W^T = [-4, -6, -17]; *0.5 = [-2, -3, -8.5]; + 2*b = [-1, -5, -4.5]
+            check(y->shape == std::vector<int64_t>({1, 3}) &&
+                      near(y->get_flat(0), -1.0) && near(y->get_flat(1), -5.0) && near(y->get_flat(2), -4.5),
+                  "ONNX import: Gemm transB=1, alpha/beta, packed+unpacked float_data, IR<4 input");
+        }
+
+        // 14b: Gemm with proto3-omitted beta=0.0, optional bias omitted, and scalar bias []
+        {
+            Bytes g;
+            f_bytes(g, 11, mk_vi("x"));
+            f_bytes(g, 12, mk_vi("y"));
+            f_bytes(g, 5, mk_tensor("W1", {2, 2}, {1, 0, 0, 2}, 0));
+            f_bytes(g, 5, mk_tensor("b1", {2}, {99, 99}, 0));
+            f_bytes(g, 5, mk_tensor("W2", {2, 2}, {1, 1, 1, -1}, 0));
+            f_bytes(g, 5, mk_tensor("W3", {2, 1}, {2, 3}, 0));
+            f_bytes(g, 5, mk_tensor("b3", {}, {4.5f}, 1));
+            f_bytes(g, 1, mk_node("Gemm", {"x", "W1", "b1"}, {"h1"}, {attr_f("beta", 0.0f, true)}));
+            f_bytes(g, 1, mk_node("Gemm", {"h1", "W2", ""}, {"h2"}));
+            f_bytes(g, 1, mk_node("Gemm", {"h2", "W3", "b3"}, {"y"}));
+            auto m = rex::import_onnx_binary(write_model("gemm_opt.onnx", g).string());
+            auto x = rex::Tensor::from_flat({1, 2}, {3.0, 5.0}, rex::DType::F32, false);
+            // h1 = [3, 10], h2 = [13, -7], y = 26 - 21 + 4.5 = 9.5
+            auto y = m->forward(x);
+            check(y->shape == std::vector<int64_t>({1, 1}) && near(y->get_flat(0), 9.5),
+                  "ONNX import: Gemm proto3 beta=0.0, empty optional bias, and scalar bias");
+        }
+
+        // 14c: MatMul + Add (both operand orders), MatMul without Add, Softmax(axis=1)
+        {
+            Bytes g;
+            f_bytes(g, 11, mk_vi("x"));
+            f_bytes(g, 12, mk_vi("y"));
+            f_bytes(g, 5, mk_tensor("W1", {2, 2}, {1, 2, -1, 1}, 0));
+            f_bytes(g, 5, mk_tensor("b1", {2}, {0.5f, -0.5f}, 1));
+            f_bytes(g, 5, mk_tensor("W2", {2, 2}, {1, 0, 0, 1}, 0));
+            f_bytes(g, 5, mk_tensor("b2", {1, 2}, {1.0f, 1.0f}, 0));
+            f_bytes(g, 5, mk_tensor("W3", {2, 2}, {1, -1, 0, 2}, 0));
+            f_bytes(g, 1, mk_node("MatMul", {"x", "W1"}, {"m1"}));
+            f_bytes(g, 1, mk_node("Add", {"m1", "b1"}, {"a1"}));
+            f_bytes(g, 1, mk_node("MatMul", {"a1", "W2"}, {"m2"}));
+            f_bytes(g, 1, mk_node("Add", {"b2", "m2"}, {"a2"})); // reversed operand order
+            f_bytes(g, 1, mk_node("MatMul", {"a2", "W3"}, {"m3"})); // no Add -> zero bias
+            f_bytes(g, 1, mk_node("Softmax", {"m3"}, {"y"}, {attr_i("axis", 1)}));
+            auto m = rex::import_onnx_binary(write_model("mm_add.onnx", g).string());
+            auto x = rex::Tensor::from_flat({1, 2}, {1.0, 2.0}, rex::DType::F32, false);
+            // m1=[-1,4], a1=[-0.5,3.5], m2=[-0.5,3.5], a2=[0.5,4.5], m3=[0.5,8.5]
+            auto y = m->forward(x);
+            double e0 = std::exp(0.5), e1 = std::exp(8.5);
+            check(m->layers.size() == 4 &&
+                      near(y->get_flat(0), e0 / (e0 + e1)) && near(y->get_flat(1), e1 / (e0 + e1)),
+                  "ONNX import: MatMul+Add fusion (both orders), MatMul-only, and Softmax(axis=1)");
+        }
+
+        // 14d: Unsupported attributes (transA=1, transB=2, unknown Gemm attr, Softmax axis=0)
+        {
+            auto make_gemm_attr = [&](const Bytes& attr) {
+                Bytes g;
+                f_bytes(g, 11, mk_vi("x"));
+                f_bytes(g, 12, mk_vi("y"));
+                f_bytes(g, 5, mk_tensor("W", {2, 2}, {1, 0, 0, 1}, 0));
+                f_bytes(g, 1, mk_node("Gemm", {"x", "W"}, {"y"}, {attr}));
+                return g;
+            };
+            Bytes g_sm;
+            f_bytes(g_sm, 11, mk_vi("x"));
+            f_bytes(g_sm, 12, mk_vi("y"));
+            f_bytes(g_sm, 1, mk_node("Softmax", {"x"}, {"y"}, {attr_i("axis", 0)}));
+            check(throws_import("bad_ta.onnx", make_gemm_attr(attr_i("transA", 1))) &&
+                      throws_import("bad_tb.onnx", make_gemm_attr(attr_i("transB", 2))) &&
+                      throws_import("bad_ua.onnx", make_gemm_attr(attr_i("bogus", 1))) &&
+                      throws_import("bad_sm.onnx", g_sm),
+                  "ONNX import: rejects transA!=0, invalid transB, unknown attrs, Softmax axis!=last");
+        }
+
+        // 14e: Invalid graph topology (standalone Add, skip Add, broken chain, bad output, multi-input, empty, dim mismatch)
+        {
+            Bytes g_empty;
+            f_bytes(g_empty, 11, mk_vi("x"));
+
+            Bytes g_add_alone;
+            f_bytes(g_add_alone, 11, mk_vi("x"));
+            f_bytes(g_add_alone, 12, mk_vi("y"));
+            f_bytes(g_add_alone, 5, mk_tensor("b", {2}, {1, 1}, 0));
+            f_bytes(g_add_alone, 1, mk_node("Add", {"x", "b"}, {"y"}));
+
+            Bytes g_skip;
+            f_bytes(g_skip, 11, mk_vi("x"));
+            f_bytes(g_skip, 12, mk_vi("y"));
+            f_bytes(g_skip, 5, mk_tensor("W", {2, 2}, {1, 0, 0, 1}, 0));
+            f_bytes(g_skip, 1, mk_node("MatMul", {"x", "W"}, {"m1"}));
+            f_bytes(g_skip, 1, mk_node("Add", {"m1", "x"}, {"y"}));
+
+            Bytes g_broken;
+            f_bytes(g_broken, 11, mk_vi("x"));
+            f_bytes(g_broken, 12, mk_vi("y"));
+            f_bytes(g_broken, 1, mk_node("Relu", {"x"}, {"h1"}));
+            f_bytes(g_broken, 1, mk_node("Relu", {"x"}, {"y"}));
+
+            Bytes g_bad_out;
+            f_bytes(g_bad_out, 11, mk_vi("x"));
+            f_bytes(g_bad_out, 12, mk_vi("other"));
+            f_bytes(g_bad_out, 1, mk_node("Relu", {"x"}, {"y"}));
+
+            Bytes g_multi_in;
+            f_bytes(g_multi_in, 11, mk_vi("x1"));
+            f_bytes(g_multi_in, 11, mk_vi("x2"));
+            f_bytes(g_multi_in, 12, mk_vi("y"));
+            f_bytes(g_multi_in, 1, mk_node("Relu", {"x1"}, {"y"}));
+
+            Bytes g_mismatch;
+            f_bytes(g_mismatch, 11, mk_vi("x"));
+            f_bytes(g_mismatch, 12, mk_vi("y"));
+            f_bytes(g_mismatch, 5, mk_tensor("W1", {2, 3}, {1, 0, 0, 0, 1, 0}, 0));
+            f_bytes(g_mismatch, 5, mk_tensor("W2", {4, 1}, {1, 1, 1, 1}, 0));
+            f_bytes(g_mismatch, 1, mk_node("Gemm", {"x", "W1"}, {"h"}));
+            f_bytes(g_mismatch, 1, mk_node("Gemm", {"h", "W2"}, {"y"}));
+
+            check(throws_import("t_empty.onnx", g_empty) &&
+                      throws_import("t_add.onnx", g_add_alone) &&
+                      throws_import("t_skip.onnx", g_skip) &&
+                      throws_import("t_broken.onnx", g_broken) &&
+                      throws_import("t_badout.onnx", g_bad_out) &&
+                      throws_import("t_multi.onnx", g_multi_in) &&
+                      throws_import("t_mis.onnx", g_mismatch),
+                  "ONNX import: rejects empty, standalone/skip Add, non-sequential, multi-input, dim mismatch");
+        }
+
+        // 14f: TensorProto validation (non-FLOAT, odd UINT8, bad/huge/neg dims, both fields, external, dir)
+        {
+            auto wrap_w = [&](const Bytes& wt) {
+                Bytes g;
+                f_bytes(g, 11, mk_vi("x"));
+                f_bytes(g, 12, mk_vi("y"));
+                f_bytes(g, 5, wt);
+                f_bytes(g, 1, mk_node("Gemm", {"x", "W"}, {"y"}));
+                return g;
+            };
+            Bytes wt_u8;
+            f_i64(wt_u8, 1, 1);
+            f_i64(wt_u8, 1, 3);
+            f_i64(wt_u8, 2, 2); // UINT8
+            f_str(wt_u8, 8, "W");
+            f_bytes(wt_u8, 9, {1, 2, 3});
+
+            Bytes wt_both = mk_tensor("W", {1, 1}, {1.0f}, 0);
+            f_f32(wt_both, 4, 1.0f);
+
+            Bytes wt_ext = mk_tensor("W", {1, 1}, {}, 0);
+            f_i64(wt_ext, 14, 1); // EXTERNAL
+
+            bool dir_rejected = false;
+            try {
+                (void)rex::import_onnx_binary(tmp.string());
+            } catch (const std::runtime_error&) {
+                dir_rejected = true;
+            }
+
+            check(throws_import("w_f64.onnx", wrap_w(mk_tensor("W", {1, 1}, {1.0f}, 0, 11))) &&
+                      throws_import("w_u8.onnx", wrap_w(wt_u8)) &&
+                      throws_import("w_short.onnx", wrap_w(mk_tensor("W", {2, 2}, {1.0f}, 0))) &&
+                      throws_import("w_huge.onnx", wrap_w(mk_tensor("W", {1000000000, 1000000000}, {1.0f}, 0))) &&
+                      throws_import("w_neg.onnx", wrap_w(mk_tensor("W", {-1, 1}, {1.0f}, 0))) &&
+                      throws_import("w_both.onnx", wrap_w(wt_both)) &&
+                      throws_import("w_ext.onnx", wrap_w(wt_ext)) &&
+                      dir_rejected,
+                  "ONNX import: rejects non-FLOAT, mismatched/overflow/neg dims, raw+float_data, external, dir");
+        }
+
+        fs::remove_all(tmp);
+    }
 }

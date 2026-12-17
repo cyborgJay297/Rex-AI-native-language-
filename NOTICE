@@ -18,7 +18,7 @@ licenses/gcc/, licenses/libgcc/, licenses/libstdc++/, and
 licenses/libwinpthread/ when available in the build toolchain.
 
 UCI Iris dataset
-examples/iris_150.csv contains the Iris dataset from the UCI Machine Learning
+examples/data/iris_150.csv contains the Iris dataset from the UCI Machine Learning
 Repository: https://archive.ics.uci.edu/dataset/53/iris
 
 Citation: Fisher, R. A. (1936). "The use of multiple measurements in taxonomic

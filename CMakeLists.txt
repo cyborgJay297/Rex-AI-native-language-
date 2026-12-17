@@ -231,7 +231,7 @@ endif()
 # -----------------------------------------------------------------------------
 if(REX_BUILD_TESTS)
   enable_testing()
-  add_test(NAME rex_unit_suite COMMAND rex_tests)
+  add_test(NAME rex_unit_suite COMMAND rex_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   add_test(NAME rex_fuzz_suite COMMAND rex_fuzz)
   set_tests_properties(rex_unit_suite PROPERTIES TIMEOUT 900)
   set_tests_properties(rex_fuzz_suite PROPERTIES TIMEOUT 900)
@@ -246,6 +246,7 @@ endif()
 install(FILES README.md LICENSE NOTICE DESTINATION .)
 install(DIRECTORY docs/ DESTINATION docs)
 install(DIRECTORY examples/ DESTINATION examples
+  USE_SOURCE_PERMISSIONS
   PATTERN "testm.json" EXCLUDE)
 
 if(WIN32)

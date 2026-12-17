@@ -2,7 +2,7 @@
 
 seed_rng(42)
 
-let raw = dataset_load_csv("examples/iris_150.csv")
+let raw = dataset_load_csv("examples/data/iris_150.csv")
 print("Dataset rows:", len(raw))
 print("Label IDs: 0=setosa, 1=versicolor, 2=virginica")
 
