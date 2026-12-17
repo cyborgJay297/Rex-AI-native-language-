@@ -4,7 +4,7 @@ This roadmap tracks what is required to move REX from an early-stage research
 language toward a dependable, production-grade toolchain, organized around
 explicit scope and honest status (see [`status.md`](status.md)).
 
-## Current Baseline (`4.1.1` + Phase 1 on `Unreleased`)
+## Current Baseline (`4.2.0`)
 
 REX ships a self-contained C++20 pipeline (lexer, parser, semantic analyzer,
 tree-walk interpreter, `.rexc` v3 bytecode compiler/VM, interactive debugger,
@@ -32,7 +32,7 @@ target and keep documentation aligned with actual capabilities:
   and fallback paths).
 - [x] **Align version metadata across legacy docs** (`architecture.md`,
   `gpu_and_dependencies.md`, `testing_matrix.md`) with `src/version.hpp`
-  (`4.1.1`).
+  (`4.2.0`).
 
 ---
 

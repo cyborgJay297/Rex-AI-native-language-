@@ -1,4 +1,4 @@
-# REX v4.1.1 Language Specification
+# REX v4.2.0 Language Specification
 
 ## 1. Lexical & Syntactic Overview
 - **Source extension:** `.rex`

@@ -1,8 +1,7 @@
 # REX Stability & Compatibility Policy
 
-This document records the stability guarantees for REX **`4.1.1` (Unreleased
-Phase 1)** so users know which surfaces are expected to stay compatible and
-which may still change.
+This document records the stability guarantees for REX **`4.2.0`** so users know
+which surfaces are expected to stay compatible and which may still change.
 
 ## Release Stage
 
@@ -18,7 +17,7 @@ and, for major transitions, paired with a migration guide
 
 | Surface | Status | Compatibility Commitment |
 | :--- | :--- | :--- |
-| **Version identifier** | Authoritative | Single source of truth in `CMakeLists.txt` → `src/version.hpp` (`rex::kRexVersion`, currently `4.1.1`). Reported by `rex --version`, CLI banners, HTTP `User-Agent`, ONNX `producer_version`, and persisted formats. |
+| **Version identifier** | Authoritative | Single source of truth in `CMakeLists.txt` → `src/version.hpp` (`rex::kRexVersion`, currently `4.2.0`). Reported by `rex --version`, CLI banners, HTTP `User-Agent`, ONNX `producer_version`, and persisted formats. |
 | **Core language syntax & semantics** | Evolving (`4.x`) | Existing documented syntax (`language_spec.md`) is kept working across patch releases. Interpreter (`rex run`) and bytecode VM (`rex vm`) aim for behavioral parity; divergences are treated as bugs. |
 | **`.rexc` bytecode format** | Backward-compatible (`v1`–`v3`) | `load_rexc_from_memory` validates magic, version (`1..3`), FNV-1a 64-bit checksum, and structural bytecode invariants (`validate_bytecode`). New opcodes in `v2`/`v3` are appended without renumbering earlier opcodes, and legacy fallback paths (`ITER_NEXT` `a = 0`, `MODEL_DECL`, `v1` un-closured functions) remain supported within `4.x`. Files from newer/unknown major `.rexc` versions are rejected cleanly. |
 | **`.rexm` model checkpoints** | Backward-compatible (`v1`–`v2`) | Checksummed binary format (`persist.cpp`); `v2` retains `v1` loading within `4.x`. |
