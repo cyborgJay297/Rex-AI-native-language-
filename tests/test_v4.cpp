@@ -2493,8 +2493,11 @@ void run_v4_tests(int& passed, int& failed) {
                 bad_rejected = true;
             }
             int r_ok = pm.cmd_remove("my-pkg");
-            std::ifstream mf(manifest);
-            std::string after((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+            std::string after;
+            {
+                std::ifstream mf(manifest);
+                after.assign((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+            }
             fs::remove_all(tmp_dir);
             check(bad_rejected && r_ok == 0 && after.find("my-pkg") == std::string::npos,
                   "v4.2.1 (16i): pkg remove rejects traversal names and handles quoted manifest keys");
@@ -2541,6 +2544,14 @@ void run_v4_tests(int& passed, int& failed) {
                             int64_t n = rex::platform::socket_recv(c, buf, sizeof(buf));
                             if (n <= 0) break;
                             data.append(buf, static_cast<size_t>(n));
+                        }
+                        size_t hdr_end = data.find("\r\n\r\n");
+                        if (hdr_end != std::string::npos && data.rfind("POST /p302 ", 0) == 0) {
+                            while (data.size() < hdr_end + 5) {
+                                int64_t n = rex::platform::socket_recv(c, buf, sizeof(buf));
+                                if (n <= 0) break;
+                                data.append(buf, static_cast<size_t>(n));
+                            }
                         }
                         std::string resp;
                         if (data.rfind("GET /redir ", 0) == 0) {
@@ -2615,16 +2626,22 @@ void run_v4_tests(int& passed, int& failed) {
                 const std::string bad_src = "let x = (\n";
                 { std::ofstream f(bad_f); f << bad_src; }
                 auto rf = rex::platform::run_process({rex_cli.string(), "fmt", bad_f.string()});
-                std::ifstream rf_in(bad_f);
-                std::string after((std::istreambuf_iterator<char>(rf_in)), std::istreambuf_iterator<char>());
+                std::string after;
+                {
+                    std::ifstream rf_in(bad_f);
+                    after.assign((std::istreambuf_iterator<char>(rf_in)), std::istreambuf_iterator<char>());
+                }
                 fs::path thr_f = tmp_dir / "thr.rex";
                 { std::ofstream f(thr_f); f << "throw \"cli-boom\"\n"; }
                 auto rt = rex::platform::run_process({rex_cli.string(), "run", thr_f.string()});
                 fs::path good_f = tmp_dir / "good.rex";
                 { std::ofstream f(good_f); f << "fn ok() {\nlet x = 1\n}\n"; }
                 auto rfg = rex::platform::run_process({rex_cli.string(), "fmt", good_f.string()});
-                std::ifstream rfg_in(good_f);
-                std::string good_after((std::istreambuf_iterator<char>(rfg_in)), std::istreambuf_iterator<char>());
+                std::string good_after;
+                {
+                    std::ifstream rfg_in(good_f);
+                    good_after.assign((std::istreambuf_iterator<char>(rfg_in)), std::istreambuf_iterator<char>());
+                }
                 fs::remove_all(tmp_dir);
                 check(rf.exited && rf.exit_code == 1 && after == bad_src &&
                           rfg.exited && rfg.exit_code == 0 && good_after == "fn ok() {\n  let x = 1\n}\n",
