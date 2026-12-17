@@ -34,6 +34,7 @@ public:
     std::shared_ptr<Environment> parent() const { return parent_; }
     const std::unordered_map<std::string, Binding>& bindings() const { return bindings_; }
     void clear() { bindings_.clear(); }
+    void clear_all() { bindings_.clear(); parent_.reset(); }
 
 private:
     std::shared_ptr<Environment> parent_;
@@ -92,5 +93,22 @@ private:
     bool profiling_ = false;
     std::unordered_map<std::string, ProfileEntry> profile_data_;
 };
+
+// Shared declarative ML helpers used by both the tree-walk interpreter and the
+// bytecode VM so `model`, `dataset`, and `train` behave identically across backends.
+ModelPtr build_declarative_model(const std::string& name,
+                                 const std::vector<std::pair<std::string, std::vector<Value>>>& layers,
+                                 const SourceSpan& span = {});
+
+DatasetPtr build_declarative_dataset(const std::string& name,
+                                     const std::vector<std::pair<std::string, Value>>& props,
+                                     const SourceSpan& span = {});
+
+void run_declarative_train(const std::string& model_name,
+                           const std::string& dataset_name,
+                           const Value& model_val,
+                           const Value& dataset_val,
+                           const std::vector<std::pair<std::string, Value>>& config,
+                           const SourceSpan& span = {});
 
 } // namespace rex

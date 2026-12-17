@@ -1,6 +1,7 @@
 #include "runtime/builtins.hpp"
 
 #include "runtime/dataset.hpp"
+#include "runtime/gc.hpp"
 #include "runtime/nn.hpp"
 #include "runtime/persist.hpp"
 #include "runtime/tensor.hpp"
@@ -148,7 +149,12 @@ void register_all_builtins(std::shared_ptr<Environment> globals) {
     def("push", [](const std::vector<Value>& args) -> Value {
         if (args.size() != 2 || !args[0].is_array()) throw RuntimeError("push() expects (array, value)");
         auto arr = std::get<ArrayPtr>(args[0].data);
+        const bool may_cycle = value_may_cycle(args[1]);
         arr->push_back(args[1]);
+        if (may_cycle) {
+            gc_track(arr);
+            gc_maybe_collect();
+        }
         return Value(static_cast<int64_t>(arr->size()));
     });
 

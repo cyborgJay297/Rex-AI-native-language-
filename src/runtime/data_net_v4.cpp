@@ -1,12 +1,17 @@
 #include "runtime/data_net_v4.hpp"
 #include "platform/platform.hpp"
+#include "runtime/gc.hpp"
 #include "runtime/json.hpp"
 #include "runtime/net.hpp"
 
 #include <atomic>
+#include <cctype>
+#include <charconv>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -233,20 +238,48 @@ DatasetPtr dataset_load_rexd(const std::string& path) {
 }
 
 TensorPtr load_ppm_image(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec) || ec) {
+        throw std::runtime_error("Cannot open PPM image '" + path + "'");
+    }
+    const uint64_t file_size = fs::file_size(path, ec);
+    constexpr uint64_t kMaxMediaBytes = 256ULL * 1024 * 1024;
+    if (ec || file_size > kMaxMediaBytes) {
+        throw std::runtime_error("PPM image '" + path + "' exceeds maximum allowed size");
+    }
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("Cannot open PPM image '" + path + "'");
     std::string magic;
-    int64_t w = 0, h = 0, maxv = 255;
-    in >> magic >> w >> h >> maxv;
-    if ((magic != "P6" && magic != "P3") || w <= 0 || h <= 0 || maxv <= 0) {
+    int64_t w = 0, h = 0, maxv = 0;
+    if (!(in >> magic >> w >> h >> maxv)) {
         throw std::runtime_error("Invalid PPM image header (expected P6 or P3)");
     }
-    auto t = Tensor::zeros({3, h, w}, DType::F32, false);
+    constexpr int64_t kMaxDim = 32768;
+    constexpr int64_t kMaxPixels = 64LL * 1024 * 1024;
+    if ((magic != "P6" && magic != "P3") || w <= 0 || h <= 0 || w > kMaxDim || h > kMaxDim ||
+        w * h > kMaxPixels || maxv <= 0 || maxv > 65535) {
+        throw std::runtime_error("Invalid PPM image header or dimensions");
+    }
+    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
     if (magic == "P6") {
-        in.get(); // consume single whitespace byte
-        std::vector<uint8_t> rgb(static_cast<size_t>(w * h * 3));
+        if (maxv > 255) {
+            throw std::runtime_error("P6 PPM images with maxval > 255 are not supported");
+        }
+        int ws = in.get(); // consume single whitespace byte
+        if (ws == std::char_traits<char>::eof()) {
+            throw std::runtime_error("Truncated P6 PPM header");
+        }
+        const std::streampos pos = in.tellg();
+        const uint64_t consumed = (pos >= 0) ? static_cast<uint64_t>(pos) : file_size;
+        const uint64_t remaining = (consumed <= file_size) ? (file_size - consumed) : 0;
+        if (remaining < pixels * 3ULL) {
+            throw std::runtime_error("Truncated P6 PPM pixel data");
+        }
+        std::vector<uint8_t> rgb(static_cast<size_t>(pixels * 3ULL));
         in.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
         if (!in) throw std::runtime_error("Truncated P6 PPM pixel data");
+        auto t = Tensor::zeros({3, h, w}, DType::F32, false);
         for (int64_t y = 0; y < h; ++y) {
             for (int64_t x = 0; x < w; ++x) {
                 size_t p = static_cast<size_t>((y * w + x) * 3);
@@ -255,21 +288,39 @@ TensorPtr load_ppm_image(const std::string& path) {
                 t->set({2, y, x}, static_cast<double>(rgb[p + 2]) / static_cast<double>(maxv));
             }
         }
-    } else {
-        for (int64_t y = 0; y < h; ++y) {
-            for (int64_t x = 0; x < w; ++x) {
-                int r = 0, g = 0, b = 0;
-                if (!(in >> r >> g >> b)) throw std::runtime_error("Truncated P3 PPM pixel data");
-                t->set({0, y, x}, static_cast<double>(r) / static_cast<double>(maxv));
-                t->set({1, y, x}, static_cast<double>(g) / static_cast<double>(maxv));
-                t->set({2, y, x}, static_cast<double>(b) / static_cast<double>(maxv));
-            }
+        return t;
+    }
+    // P3 ASCII requires at least 3 single-digit samples + 2 separators per pixel ("0 0 0").
+    const std::streampos pos = in.tellg();
+    const uint64_t consumed = (pos >= 0) ? static_cast<uint64_t>(pos) : file_size;
+    const uint64_t remaining = (consumed <= file_size) ? (file_size - consumed) : 0;
+    if (remaining < pixels * 5ULL) {
+        throw std::runtime_error("Truncated P3 PPM pixel data");
+    }
+    auto t = Tensor::zeros({3, h, w}, DType::F32, false);
+    for (int64_t y = 0; y < h; ++y) {
+        for (int64_t x = 0; x < w; ++x) {
+            int r = 0, g = 0, b = 0;
+            if (!(in >> r >> g >> b)) throw std::runtime_error("Truncated P3 PPM pixel data");
+            t->set({0, y, x}, static_cast<double>(r) / static_cast<double>(maxv));
+            t->set({1, y, x}, static_cast<double>(g) / static_cast<double>(maxv));
+            t->set({2, y, x}, static_cast<double>(b) / static_cast<double>(maxv));
         }
     }
     return t;
 }
 
 TensorPtr load_wav_audio(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec) || ec) {
+        throw std::runtime_error("Cannot open WAV file '" + path + "'");
+    }
+    const uint64_t file_size = fs::file_size(path, ec);
+    constexpr uint64_t kMaxMediaBytes = 256ULL * 1024 * 1024;
+    if (ec || file_size > kMaxMediaBytes) {
+        throw std::runtime_error("WAV file '" + path + "' exceeds maximum allowed size");
+    }
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("Cannot open WAV file '" + path + "'");
     std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -302,6 +353,7 @@ TensorPtr load_wav_audio(const std::string& path) {
     }
     if (data_off == 0) throw std::runtime_error("WAV file missing data chunk");
     size_t total_samples = data_sz / (2 * channels);
+    if (total_samples == 0) throw std::runtime_error("WAV file contains no audio samples");
     auto t = Tensor::zeros({static_cast<int64_t>(channels), static_cast<int64_t>(total_samples)}, DType::F32, false);
     for (size_t s = 0; s < total_samples; ++s) {
         for (uint16_t ch = 0; ch < channels; ++ch) {
@@ -355,6 +407,39 @@ std::string base64_encode_bytes(const uint8_t* data, size_t len) {
     out.resize(static_cast<size_t>(actual));
     return out;
 }
+
+bool ws_looks_like_ipv4(const std::string& host) {
+    int parts = 0;
+    size_t i = 0;
+    while (i < host.size() && parts < 4) {
+        size_t dot = host.find('.', i);
+        std::string seg = (dot == std::string::npos) ? host.substr(i) : host.substr(i, dot - i);
+        if (seg.empty() || seg.size() > 3) return false;
+        int val = 0;
+        for (char c : seg) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+            val = val * 10 + (c - '0');
+        }
+        if (val > 255) return false;
+        ++parts;
+        if (dot == std::string::npos) return parts == 4;
+        i = dot + 1;
+    }
+    return false;
+}
+
+std::string ws_to_lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string ws_trim(std::string s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
+    return s.substr(a, b - a);
+}
 } // namespace
 
 int64_t ws_connect(const std::string& url, int timeout_ms, const std::string& ca_file) {
@@ -373,55 +458,74 @@ int64_t ws_connect(const std::string& url, int timeout_ms, const std::string& ca
     size_t slash = rest.find('/');
     std::string hostport = (slash == std::string::npos) ? rest : rest.substr(0, slash);
     std::string path = (slash == std::string::npos) ? "/" : rest.substr(slash);
+    if (hostport.empty()) throw std::runtime_error("ws_connect: empty host");
     std::string host = hostport;
     std::string port = is_tls ? "443" : "80";
-    size_t colon = hostport.rfind(':');
-    if (colon != std::string::npos) {
-        host = hostport.substr(0, colon);
-        port = hostport.substr(colon + 1);
+    if (hostport.front() == '[') {
+        size_t close_br = hostport.find(']');
+        if (close_br == std::string::npos) throw std::runtime_error("ws_connect: invalid IPv6 host");
+        host = hostport.substr(1, close_br - 1);
+        if (close_br + 1 < hostport.size()) {
+            if (hostport[close_br + 1] != ':') throw std::runtime_error("ws_connect: invalid authority");
+            port = hostport.substr(close_br + 2);
+        }
+    } else {
+        size_t colon = hostport.rfind(':');
+        if (colon != std::string::npos) {
+            host = hostport.substr(0, colon);
+            port = hostport.substr(colon + 1);
+        }
+    }
+    if (host.empty()) throw std::runtime_error("ws_connect: empty host");
+    uint32_t port_num = 0;
+    const auto [pend, pec] = std::from_chars(port.data(), port.data() + port.size(), port_num);
+    if (pec != std::errc{} || pend != port.data() + port.size() || port_num == 0 || port_num > 65535) {
+        throw std::runtime_error("ws_connect: invalid port '" + port + "'");
     }
 
-    int fd = platform::tcp_connect(host, port, timeout_ms);
-
     auto conn = std::make_shared<WsConn>();
-    conn->fd = fd;
     conn->is_tls = is_tls;
+    struct WsInitGuard {
+        std::shared_ptr<WsConn>& c;
+        bool committed = false;
+        ~WsInitGuard() {
+            if (!committed && c) {
+                if (c->ssl) { SSL_free(c->ssl); c->ssl = nullptr; }
+                if (c->ctx) { SSL_CTX_free(c->ctx); c->ctx = nullptr; }
+                if (c->fd >= 0) { platform::close_socket(c->fd); c->fd = -1; }
+            }
+        }
+    } init_guard{conn};
+
+    conn->fd = platform::tcp_connect(host, port, timeout_ms);
 
     if (is_tls) {
         conn->ctx = SSL_CTX_new(TLS_client_method());
-        if (!conn->ctx) { platform::close_socket(fd); throw std::runtime_error("ws_connect: SSL_CTX_new failed"); }
+        if (!conn->ctx) throw std::runtime_error("ws_connect: SSL_CTX_new failed");
         SSL_CTX_set_min_proto_version(conn->ctx, TLS1_2_VERSION);
         SSL_CTX_set_verify(conn->ctx, SSL_VERIFY_PEER, nullptr);
         if (!ca_file.empty()) {
             if (SSL_CTX_load_verify_locations(conn->ctx, ca_file.c_str(), nullptr) != 1) {
-                SSL_CTX_free(conn->ctx);
-                platform::close_socket(fd);
                 throw std::runtime_error("ws_connect: failed to load CA file '" + ca_file + "'");
             }
         } else {
             SSL_CTX_set_default_verify_paths(conn->ctx);
         }
         conn->ssl = SSL_new(conn->ctx);
-        if (!conn->ssl) {
-            SSL_CTX_free(conn->ctx);
-            platform::close_socket(fd);
-            throw std::runtime_error("ws_connect: SSL_new failed");
-        }
-        // v4.0.0 verified the chain but never bound it to the host name, so any
-        // valid certificate would pass. Set the expected identity explicitly.
+        if (!conn->ssl) throw std::runtime_error("ws_connect: SSL_new failed");
         X509_VERIFY_PARAM* param = SSL_get0_param(conn->ssl);
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (host.find(':') != std::string::npos) {
-            X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str());
+        const bool is_ip = (host.find(':') != std::string::npos) || ws_looks_like_ipv4(host);
+        if (is_ip) {
+            if (X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str()) != 1) {
+                throw std::runtime_error("ws_connect: invalid IP literal '" + host + "'");
+            }
         } else {
             X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size());
+            SSL_set_tlsext_host_name(conn->ssl, host.c_str());
         }
-        SSL_set_tlsext_host_name(conn->ssl, host.c_str());
-        SSL_set_fd(conn->ssl, fd);
+        SSL_set_fd(conn->ssl, conn->fd);
         if (SSL_connect(conn->ssl) != 1 || SSL_get_verify_result(conn->ssl) != X509_V_OK) {
-            SSL_free(conn->ssl);
-            SSL_CTX_free(conn->ctx);
-            platform::close_socket(fd);
             throw std::runtime_error("ws_connect: TLS handshake/verification failed for '" + host + "'");
         }
     }
@@ -447,10 +551,33 @@ int64_t ws_connect(const std::string& url, int timeout_ms, const std::string& ca
         hdr_buf.push_back(ch);
         if (hdr_buf.size() > 8192) throw std::runtime_error("ws_connect: HTTP upgrade header too large");
     }
-    if (hdr_buf.find("101") == std::string::npos) {
-        throw std::runtime_error("ws_connect: server rejected WebSocket upgrade");
+    const size_t first_crlf = hdr_buf.find("\r\n");
+    const std::string status_line = (first_crlf == std::string::npos) ? hdr_buf : hdr_buf.substr(0, first_crlf);
+    if (status_line.rfind("HTTP/1.1 101", 0) != 0 ||
+        (status_line.size() > 12 && status_line[12] != ' ')) {
+        throw std::runtime_error("ws_connect: server rejected WebSocket upgrade (" + status_line + ")");
+    }
+    // Verify RFC 6455 Sec-WebSocket-Accept header.
+    const std::string accept_input = ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    uint8_t digest[SHA_DIGEST_LENGTH];
+    SHA1(reinterpret_cast<const uint8_t*>(accept_input.data()), accept_input.size(), digest);
+    const std::string expected_accept = base64_encode_bytes(digest, SHA_DIGEST_LENGTH);
+    bool accept_ok = false;
+    std::istringstream hss(hdr_buf.substr(first_crlf + 2));
+    std::string hline;
+    while (std::getline(hss, hline)) {
+        size_t colon = hline.find(':');
+        if (colon == std::string::npos) continue;
+        if (ws_to_lower(ws_trim(hline.substr(0, colon))) == "sec-websocket-accept") {
+            accept_ok = (ws_trim(hline.substr(colon + 1)) == expected_accept);
+            break;
+        }
+    }
+    if (!accept_ok) {
+        throw std::runtime_error("ws_connect: missing or invalid Sec-WebSocket-Accept header");
     }
     conn->open = true;
+    init_guard.committed = true;
     std::lock_guard<std::mutex> lk(g_ws_mu);
     int64_t id = g_next_ws_id++;
     g_ws_conns[id] = conn;
@@ -508,6 +635,13 @@ std::string ws_recv_text(int64_t handle) {
         ws_raw_read_exact(*c, ext, 8);
         len = 0;
         for (int i = 0; i < 8; ++i) len = (len << 8) | ext[i];
+        if ((len & (1ULL << 63)) != 0) {
+            throw std::runtime_error("ws_recv: invalid WebSocket 64-bit payload length (MSB set)");
+        }
+    }
+    constexpr uint64_t kMaxWsFrameBytes = 16ULL * 1024 * 1024; // 16 MiB cap
+    if (len > kMaxWsFrameBytes) {
+        throw std::runtime_error("ws_recv: frame payload exceeds maximum allowed size (16 MiB)");
     }
     uint8_t mask[4] = {0, 0, 0, 0};
     if (masked) ws_raw_read_exact(*c, mask, 4);
@@ -679,7 +813,24 @@ bool atomic_cas(int64_t handle, int64_t expected, int64_t desired) {
 }
 
 int64_t future_spawn(std::function<Value()> fn) {
-    std::shared_future<Value> fut = std::async(std::launch::async, std::move(fn)).share();
+    // Hold a GcPauseGuard from before launch until the worker's return value is
+    // published into the shared state so gc_collect() cannot race on captured or
+    // returned Value refcounts. Move `pause` into a local so it is released when
+    // the worker finishes rather than staying pinned inside `g_futures`.
+    auto pause = std::make_shared<GcPauseGuard>();
+    std::shared_future<Value> fut = std::async(
+        std::launch::async,
+        [fn = std::move(fn), pause = std::move(pause)]() mutable -> Value {
+            struct ReleaseGuard {
+                std::function<Value()>& f;
+                std::shared_ptr<GcPauseGuard>& g;
+                ~ReleaseGuard() {
+                    f = nullptr;
+                    g.reset();
+                }
+            } release{fn, pause};
+            return fn();
+        }).share();
     std::lock_guard<std::mutex> lk(g_conc_mu);
     int64_t id = g_next_future_id++;
     g_futures[id] = std::move(fut);

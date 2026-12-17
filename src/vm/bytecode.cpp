@@ -48,6 +48,17 @@ const char* opcode_name(OpCode op) {
         case OpCode::MAKE_CLOSURE: return "MAKE_CLOSURE";
         case OpCode::PUSH_SCOPE: return "PUSH_SCOPE";
         case OpCode::POP_SCOPE: return "POP_SCOPE";
+        case OpCode::MEMBER_SET: return "MEMBER_SET";
+        case OpCode::MAKE_STRUCT: return "MAKE_STRUCT";
+        case OpCode::MAKE_ENUM: return "MAKE_ENUM";
+        case OpCode::MAKE_MODULE: return "MAKE_MODULE";
+        case OpCode::INFER: return "INFER";
+        case OpCode::TRY_BEGIN: return "TRY_BEGIN";
+        case OpCode::TRY_END: return "TRY_END";
+        case OpCode::THROW: return "THROW";
+        case OpCode::DATASET_DECL: return "DATASET_DECL";
+        case OpCode::TRAIN: return "TRAIN";
+        case OpCode::BUILD_MODEL: return "BUILD_MODEL";
         case OpCode::HALT: return "HALT";
     }
     return "UNKNOWN";
@@ -103,6 +114,12 @@ bool validate_bytecode(const BytecodeProgram& prog, std::string& out_error) {
             case OpCode::DEFINE_VAR:
             case OpCode::STORE_VAR:
             case OpCode::MEMBER_GET:
+            case OpCode::MEMBER_SET:
+            case OpCode::MAKE_STRUCT:
+            case OpCode::MAKE_ENUM:
+            case OpCode::MAKE_MODULE:
+            case OpCode::DATASET_DECL:
+            case OpCode::BUILD_MODEL:
                 if (ins.a >= prog.names.size()) {
                     out_error = "Invalid name index at ip=" + std::to_string(ip);
                     return false;
@@ -126,13 +143,14 @@ bool validate_bytecode(const BytecodeProgram& prog, std::string& out_error) {
                 break;
             case OpCode::JUMP:
             case OpCode::JUMP_IF_FALSE:
+            case OpCode::TRY_BEGIN:
                 if (ins.a >= prog.code.size()) {
                     out_error = "Out-of-bounds jump target at ip=" + std::to_string(ip);
                     return false;
                 }
                 break;
             default:
-                if (static_cast<uint8_t>(ins.op) > static_cast<uint8_t>(OpCode::HALT)) {
+                if (static_cast<uint8_t>(ins.op) > static_cast<uint8_t>(OpCode::BUILD_MODEL)) {
                     out_error = "Unknown opcode at ip=" + std::to_string(ip);
                     return false;
                 }
@@ -293,6 +311,9 @@ BytecodeProgram load_rexc_from_memory(const uint8_t* data, size_t len) {
     size_t pos = 4;
     BytecodeProgram prog;
     prog.version = read_u32(buf, pos);
+    if (prog.version == 0 || prog.version > 3) {
+        throw std::runtime_error("Unsupported .rexc bytecode version " + std::to_string(prog.version));
+    }
 
     uint32_t n_consts = read_u32(buf, pos);
     for (uint32_t i = 0; i < n_consts; ++i) {

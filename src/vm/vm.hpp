@@ -30,6 +30,11 @@ public:
     }
     uint32_t max_call_depth() const { return max_call_depth_; }
 
+    // Instruction-count ("fuel") limit; 0 disables the limit.
+    // Exhaustion raises an uncatchable RuntimeError so loops cannot swallow it.
+    void set_max_instructions(size_t limit) { max_instructions_ = limit; }
+    size_t max_instructions() const { return max_instructions_; }
+
     size_t instructions_executed() const { return ins_count_; }
 
 private:
@@ -37,6 +42,7 @@ private:
 
     std::ostream& out_;
     size_t ins_count_ = 0;
+    size_t max_instructions_ = 0;
     uint32_t max_call_depth_ = kDefaultMaxCallDepth;
 
     struct CallFrame {

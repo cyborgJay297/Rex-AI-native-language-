@@ -3,11 +3,15 @@ name: CI
 on:
   push:
     branches:
-      - "**"
+      - main
   pull_request:
     branches:
       - main
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -46,6 +50,7 @@ jobs:
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-openssl
+            diffutils
 
       - name: Build and test (Linux and macOS)
         if: runner.os != 'Windows'
@@ -60,6 +65,7 @@ jobs:
             -DREX_WERROR=ON
           cmake --build build-cmake
           ctest --test-dir build-cmake --output-on-failure
+          REX=./build-cmake/rex ./examples/run_all.sh
 
       - name: Build and test (Windows)
         if: runner.os == 'Windows'
@@ -72,6 +78,7 @@ jobs:
             -DREX_WERROR=ON
           cmake --build build-cmake
           ctest --test-dir build-cmake --output-on-failure
+          REX=./build-cmake/rex.exe ./examples/run_all.sh
 
   sanitizers:
     name: AddressSanitizer and UndefinedBehaviorSanitizer
@@ -107,6 +114,42 @@ jobs:
             -DREX_WERROR=ON
           cmake --build build-cmake
           ctest --test-dir build-cmake --output-on-failure
+          REX=./build-cmake/rex ./examples/run_all.sh
+
+  tsan:
+    name: ThreadSanitizer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libssl-dev
+
+      - name: Add TSan-enabled C++ compiler wrapper
+        run: |
+          wrapper_dir="$RUNNER_TEMP/rex-tsan-bin"
+          mkdir -p "$wrapper_dir"
+          cat > "$wrapper_dir/g++" <<'EOF'
+          #!/usr/bin/env bash
+          exec /usr/bin/g++ -fsanitize=thread -fno-omit-frame-pointer "$@"
+          EOF
+          chmod +x "$wrapper_dir/g++"
+          echo "$wrapper_dir" >> "$GITHUB_PATH"
+          echo "CXX=$wrapper_dir/g++" >> "$GITHUB_ENV"
+
+      - name: Build and test with ThreadSanitizer
+        run: |
+          cmake -S . -B build-cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DREX_BUILD_TESTS=ON \
+            -DREX_BUILD_BENCHMARKS=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DREX_WERROR=ON
+          cmake --build build-cmake --target rex_tests rex
+          ./build-cmake/rex_tests
 
   timed-fuzz:
     name: Timed fuzz run (60 seconds)
