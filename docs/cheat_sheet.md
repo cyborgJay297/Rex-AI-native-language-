@@ -1,6 +1,6 @@
-# REX Cheat Sheet (v4.2.0)
+# REX Cheat Sheet (v4.2.1)
 
-A fast, complete reference for REX syntax, CLI commands, standard builtins, tensors, training, networking, and tooling. Every code snippet follows the implemented v4.2.0 syntax.
+A fast, complete reference for REX syntax, CLI commands, standard builtins, tensors, training, networking, and tooling. Every code snippet follows the implemented v4.2.1 syntax.
 
 **Contents:** [CLI](#cli) · [Debugger](#interactive-debugger) · [Syntax & Literals](#syntax--literals) · [Bindings & Types](#bindings--types) · [Operators & Pipelines](#operators--pipelines) · [Control Flow](#control-flow) · [Functions & Closures](#functions--closures) · [Structs, Enums & Modules](#structs-enums--modules) · [Error Handling](#error-handling) · [Collections, Strings & Math](#collections-strings--math) · [Tensors & Autograd](#tensors--autograd) · [Models, Training & Persistence](#models-training--persistence) · [Datasets, JSON & Media](#datasets-json--media) · [Networking](#networking) · [Concurrency, System & FFI](#concurrency-system--ffi) · [Interpreter vs. VM](#interpreter-vs-bytecode-vm) · [Common Gotchas](#common-gotchas)
 
@@ -16,13 +16,13 @@ All file-taking commands require a **regular file** (directories are rejected wi
 |---|---|
 | Run on the interpreter | `rex run [--max-depth N] file.rex` |
 | Run source or `.rexc` on the bytecode VM | `rex vm [--max-depth N] [--max-steps N] file.rex\|file.rexc` |
-| Compile & validate optimized `.rexc` (v2) | `rex compile file.rex [out.rexc]` (or `-o out.rexc`) |
+| Compile & validate optimized `.rexc` (v3) | `rex compile file.rex [out.rexc]` (or `-o out.rexc`) |
 | Build standalone native executable | `rex build file.rex [out]` (or `-o out`) |
 | Step-debug on the bytecode VM | `rex debug [--max-depth N] [--max-steps N] file.rex` |
 | Profile calls & tensor memory | `rex profile [--max-depth N] file.rex` |
 | Check syntax, imports & types only | `rex check file.rex` |
 | Run static lint & style checks | `rex lint file.rex` |
-| Format a file in place | `rex fmt file.rex` |
+| Format a file in place (lex/parse-checked first) | `rex fmt file.rex` |
 | Generate Markdown API docs | `rex doc file.rex` |
 | Print parsed AST | `rex ast file.rex` |
 | Start minimal JSON-RPC LSP (stdio) | `rex lsp` |
@@ -471,7 +471,7 @@ Unknown keys or values are rejected with a diagnostic.
 - Map-based: `http_request(config_map)`, `api_request(config_map)`.
 - Files: `download_file(url, dest_path, opts?)`, `upload_file(url, file_path, headers?, ca_file?)`.
 - Response map keys: `"status"` (`i64`), `"body"` (`str`), `"final_url"` (`str`), `"headers"` (`map<str, str>`).
-- **Request safety:** CR/LF and control characters in URLs, methods, and header names/values are rejected (tabs allowed in values). Caller-supplied `Host`, `Content-Length`, and `Transfer-Encoding` are rejected; `Host` (including bracketed IPv6) and `Content-Length` are generated automatically, and `User-Agent` is `REX/4.2.0`. Cross-origin redirects strip `Authorization`, `Proxy-Authorization`, and `Cookie` case-insensitively.
+- **Request safety:** CR/LF and control characters in URLs, methods, and header names/values are rejected (tabs allowed in values). Caller-supplied `Host`, `Content-Length`, and `Transfer-Encoding` are rejected; `Host` (including bracketed IPv6) and `Content-Length` are generated automatically, and `User-Agent` is `REX/4.2.1`. Cross-origin redirects strip sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-Api-Key`, and `X-Auth-Token`) case-insensitively and reject non-`http`/`https` schemes.
 
 ### WebSocket (RFC 6455)
 

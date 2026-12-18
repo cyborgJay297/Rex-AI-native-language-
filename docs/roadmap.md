@@ -4,7 +4,7 @@ This roadmap tracks what is required to move REX from an early-stage research
 language toward a dependable, production-grade toolchain, organized around
 explicit scope and honest status (see [`status.md`](status.md)).
 
-## Current Baseline (`4.2.0`)
+## Current Baseline (`4.2.1`)
 
 REX ships a self-contained C++20 pipeline (lexer, parser, semantic analyzer,
 tree-walk interpreter, `.rexc` v3 bytecode compiler/VM, interactive debugger,
@@ -32,7 +32,7 @@ target and keep documentation aligned with actual capabilities:
   and fallback paths).
 - [x] **Align version metadata across legacy docs** (`architecture.md`,
   `gpu_and_dependencies.md`, `testing_matrix.md`) with `src/version.hpp`
-  (`4.2.0`).
+  (`4.2.1`).
 
 ---
 
@@ -88,7 +88,7 @@ untrusted inputs and cyclic graphs, and automated sanitizer/example coverage in 
     bytecode opcode fuzzing to `0..63`, and executing validated random bytecode
     under the VM fuel limit) and added differential, cycle-collector, fuel-limit,
     dynamic-`model`, hardening, and concurrency tests in `tests/test_v4.cpp`
-    (238 total checks).
+    (238 checks in v4.2.0; 255 in v4.2.1 after adding regression checks `16a`–`16k`).
 - [x] **VM instruction-count ("fuel") limit & dynamic `model` layer arguments:**
   - Added `BytecodeVM::set_max_instructions(size_t)` (`0` = unlimited) checked
     outside the `try`/`catch` dispatch block so loops cannot swallow fuel

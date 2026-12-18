@@ -1,9 +1,9 @@
-# REX v4.2.0 Language Specification
+# REX v4.2.1 Language Specification
 
 ## 1. Lexical & Syntactic Overview
 - **Source extension:** `.rex`
 - **Comments:** `-- single-line comment`
-- **Strings:** Standard double-quoted strings with escapes (`\n`, `\r`, `\t`, `\\`, `\"`, `\uXXXX`) and raw strings `r"..."` or `r'...'` (no escape processing; may span lines).
+- **Strings:** Standard double-quoted strings with escapes (`\n`, `\r`, `\t`, `\\`, `\"`, `\uXXXX`, including UTF-16 surrogate pairs `\uD800`–`\uDBFF` followed by `\uDC00`–`\uDFFF`) and raw strings `r"..."` or `r'...'` (no escape processing; may span lines).
 - **Declarations:**
   - `let x: T = expr` (immutable binding)
   - `var x: T = expr` (mutable binding)
@@ -31,12 +31,13 @@
 
 ## 3. Semantics Notes
 - **Equality:** `==` and `!=` perform structural equality for primitives, arrays, maps, `Option`/`Result`, and tensors (comparing dtype, shape, and logical elements, including transposed views), handling cyclic arrays/maps without overflowing the stack. `match` compares patterns with the same equality.
-- **Integer arithmetic:** Scalar and integer-tensor arithmetic check for overflow, underflow, and division by zero and raise a runtime error instead of wrapping.
+- **Integer arithmetic:** Scalar and integer-tensor arithmetic check for overflow, underflow, and division by zero and raise a runtime error instead of wrapping; `i64`/`u64` tensors preserve full 64-bit precision (negative inputs to `u64` are rejected). Ordering (`<`, `<=`, `>`, `>=`) applies to numbers only (`E2012` on strings), and missing fields in struct literals are rejected statically (`E2017`).
 - **Tensor dtype promotion:** Mixing `float` with `i64`/`u64` promotes to `f64`; mixing `float` with narrower integers (or `f16` with `bf16`) promotes to `f32`.
 - **`train` configuration:** Only `optimizer` (`"adam"`, `"sgd"`), `loss` (`"mse"`, `"cross_entropy"`), `epochs` (`i64`), `lr` (numeric), and `batch` (`i64`) are accepted; unknown keys or values are rejected.
-- **JSON serialization:** Integral `f64` values retain a trailing `.0` (e.g. `1.0`). `Option`/`Result` values serialize as `null` (`none()`), `x` (`some(x)`), `{"ok":x}` (`ok(x)`), and `{"err":e}` (`err(e)`). UTF-16 surrogate pairs decode to valid UTF-8; lone surrogates and out-of-range numbers raise parse errors.
+- **JSON serialization:** Integral `f64` values retain a trailing `.0` (e.g. `1.0`). `Option`/`Result` values serialize as `null` (`none()`), `x` (`some(x)`), `{"ok":x}` (`ok(x)`), and `{"err":e}` (`err(e)`). UTF-16 surrogate pairs decode to valid UTF-8 and subnormal `f64` values (e.g. `5e-324`) are preserved; lone surrogates, unescaped control characters (`< 0x20`), leading zeros on numbers, and out-of-range numbers raise parse errors.
 - **Call depth & VM step limit:** Both the interpreter and bytecode VM enforce a default maximum call depth of `64` (configurable up to `256` via `--max-depth N`). On `rex vm` and `rex debug`, `--max-steps N` (or `--max-steps=N`, positive integer; invalid values exit `2`) enforces an instruction-count ("fuel") limit that raises an uncatchable `RuntimeError` on exhaustion (exit `1`).
-- **Cycle collection:** Reference cycles across arrays, maps, structs, module namespaces, and multi-hop closure environments are reclaimed automatically via trial deletion (on adaptive threshold and interpreter/VM teardown) or on demand with `gc_collect()`.
+- **Cycle collection & deep containers:** Reference cycles across arrays, maps, structs, module namespaces, and multi-hop closure environments are reclaimed automatically via trial deletion (on adaptive threshold and interpreter/VM teardown) or on demand with `gc_collect()`. Stringification, structural equality, and teardown of deeply nested containers run iteratively with `O(1)` call-stack depth.
+- **Errors & `print`:** Uncaught `throw` values report a clean runtime error and exit `1` (rather than aborting). `print(...)` buffers formatted arguments before emitting to `stdout`, and `stdout` is flushed before printing runtime errors.
 
 ## 4. Execution Modes
 1. **Tree-Walk Interpreter (`rex run file.rex`):** Direct AST evaluation after module resolution and static semantic checks.

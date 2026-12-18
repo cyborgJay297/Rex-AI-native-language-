@@ -512,7 +512,7 @@ rex compile examples/01_basics/pipeline.rex pipeline.rexc
 rex vm pipeline.rexc
 ```
 
-`.rexc` v2 files are structurally validated and include an FNV-1a 64-bit checksum (corrupted files are rejected).
+`.rexc` v3 files are structurally validated and include an FNV-1a 64-bit checksum (corrupted files are rejected; v1/v2 files remain loadable).
 
 ### 2. Debug inside a function
 
@@ -562,7 +562,7 @@ Expected output:
 true false true
 ```
 
-The generated binary embeds the `.rexc` bytes and loads them directly from memory — no writable temp directory is needed at runtime — and wraps execution in `try`/`catch` so runtime errors print `runtime error: ...` and exit `1`. Set `REX_CXX` if you want `rex build` to use a compiler other than `g++`. If a program uses a construct unsupported by the bytecode compiler (such as non-constant arguments inside a declarative `model` layer), `rex build` reports a `bytecode error` and exits non-zero instead of producing a broken binary.
+The generated binary embeds the `.rexc` bytes and loads them directly from memory — no writable temp directory is needed at runtime — and wraps execution in `try`/`catch` so runtime errors (and uncaught `throw` values) print `runtime error: ...` and exit `1`. Set `REX_CXX` if you want `rex build` to use a compiler other than `g++`. If compilation fails (for example due to an unsupported construct), `rex build` reports a `bytecode error` and exits non-zero instead of producing a broken binary.
 
 ### 4. Profile execution
 

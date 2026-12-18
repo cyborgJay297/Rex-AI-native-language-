@@ -1377,7 +1377,7 @@ void run_v4_tests(int& passed, int& failed) {
               "v4.1.1 #16: exact recursion depth boundary matches between interpreter and VM");
 
         // #20: unified version constant
-        check(std::string(rex::kRexVersion) == "4.2.0", "v4.1.1 #20: unified kRexVersion");
+        check(std::string(rex::kRexVersion) == "4.2.1", "v4.1.1 #20: unified kRexVersion");
 
         // #21 & #23: tensor dtype annotations + bool tensor_from
         auto dt_r = run_rex_v4(

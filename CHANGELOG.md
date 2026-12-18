@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+
+## [4.2.1] - 2026-12-17
 ### Fixed
 - **Uncaught `throw` & `print` ordering:** Derived `UserThrowSignal` from `RuntimeError` so uncaught `throw` values report a clean runtime error (including across `future_spawn` / `call_function`) instead of terminating with `SIGABRT`; buffered `print(...)` arguments before emitting to `stdout` and flushed `stdout` before printing runtime errors. Wrapped `main()` in `std::bad_alloc` / `std::exception` catch blocks.
 - **Autograd continuity:** Preserved gradient tracking across `clone`, `to_dtype`, and `to_device` (when the target dtype is floating-point) and attached a backward node to `tensor_scatter` (last-write-wins for repeated indices). `tensor_param` continues to produce a detached leaf tensor.
@@ -10,7 +12,7 @@
 - **JSON, lexer, CSV & `rex fmt`:** Rejected unescaped control characters (`< 0x20`) and leading zeros in `json_parse`; combined valid UTF-16 `\uD800..\uDBFF` + `\uDC00..\uDFFF` surrogate pairs in the lexer; validated `has_header`/`label_col` types and stripped UTF-8 BOMs on line 1 in `dataset_load_csv`; made `rex fmt` lex/parse-check source before modifying a file or exiting `0`.
 - **HTTP client hardening & RFC compliance:** Reused `is_sensitive_header()` on cross-origin redirects (stripping `X-Api-Key`, `X-Auth-Token`, etc. in addition to `Authorization`/`Proxy-Authorization`/`Cookie`); stripped `#fragment` and `userinfo@` and handled `host?query` in `parse_url` / `append_query_params`; trimmed HTTP OWS on header values and `Location`; rejected non-`http`/`https` redirect schemes and supported `//` protocol-relative redirects; uppercased request methods (fixing `head`/`post` handling); skipped up to 16 interim `1xx` (`!= 101`) response blocks and stopped/truncated at `Content-Length`.
 - **Language, concurrency & package edge cases:** Rejected missing struct literal fields in `sema.cpp` (`E2017`); added `pow` domain errors for `(negative, fractional)` and `(0, negative)`; unquoted manifest keys in `read_manifest` and validated package names in `cmd_remove`; replaced raw `std::mutex` with an ownership-tracking `MutexObj` (rejecting self-deadlock and unlocked/non-owner `mutex_unlock`); rejected non-int `atomic_create` and clarified `mutex_*`/`atomic_*` errors.
-- **Fuzzer & docs:** Added `--seed U64` (logged on completion) to `rex_fuzz`, wired `--seed "${{ github.run_id }}"` in CI, and replaced the stale `.rexc` v4 seed with checksum-valid `.rexc` v3 / `.rexm` v2 seeds (with periodic FNV-1a trailer refresh). Updated `docs/cheat_sheet.md` to clarify ordering applies to numbers only and document current autograd and rank/axis limits.
+- **Fuzzer & docs:** Added `--seed U64` (logged on completion) to `rex_fuzz`, switched phase slicing to milliseconds (so `--duration-seconds 5` allocates time to all 6 targets instead of truncating to `0`s), wired `--seed "${{ github.run_id }}"` in CI, and replaced the stale `.rexc` v4 seed with checksum-valid `.rexc` v3 / `.rexm` v2 seeds (with periodic FNV-1a trailer refresh). Added regression tests `16a`–`16k` in `tests/test_v4.cpp` (255 total checks) and updated Markdown documentation (`README.md`, `docs/*`) to `v4.2.1`.
 
 ## [4.2.0] - 2026-12-17
 ### Added
