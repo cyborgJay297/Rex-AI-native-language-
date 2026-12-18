@@ -5,15 +5,15 @@ first program, bundled examples, and the next lessons. REX is still early-stage:
 the command-line runtime is usable, while some language, GPU, and package
 features are limited or experimental. See [`status.md`](status.md) for current
 status, [`language_spec.md`](language_spec.md) for exact syntax, and
-[`testing_matrix.md`](testing_matrix.md) for the historical v4.0.0 testing
-snapshot.
+[`testing_matrix.md`](testing_matrix.md) for the current test/CI baseline and
+historical v4.0.0 testing snapshot.
 
 ## Pre-built release downloads
 
 Open the [REX GitHub Releases page](https://github.com/cyborgJay297/Rex-AI-native-language-/releases)
 and download the artifact for your operating system (earlier releases such as
 v4.1.0 included the Windows installer only; newer version-tagged releases also
-publish Linux and macOS archives).
+publish Linux and macOS archives, plus `SHA256SUMS` starting with `v4.2.0`).
 
 | Platform | Artifact |
 |---|---|

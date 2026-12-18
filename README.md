@@ -1,6 +1,6 @@
 # REX Programming Language
 
-[![Version](https://img.shields.io/badge/version-v4.2.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v4.2.1-blue.svg)](CHANGELOG.md)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 [![CI](https://github.com/cyborgJay297/Rex-AI-native-language-/actions/workflows/ci.yml/badge.svg)](https://github.com/cyborgJay297/Rex-AI-native-language-/actions/workflows/ci.yml)
@@ -56,8 +56,8 @@ equal: true true
 | Area | What's Included |
 |---|---|
 | **Language** | `const`/`let`/`var`, optional type annotations, functions, lexical closures, mutual recursion, `\|>` pipelines, `struct`, `enum`, `match`/`case`, `try`/`catch`/`throw`, `Option<T>` & `Result<T, E>` (function syntax), raw strings `r"..."`, and cycle-safe structural `==`/`!=`. |
-| **Execution** | Tree-walk interpreter (`rex run`), optimizing `.rexc` v2 bytecode compiler & stack VM (`rex compile`, `rex vm`, FNV-1a checksums, constant folding, DCE), interactive step debugger (`rex debug`), profiler (`rex profile`), and standalone native executable builder (`rex build`, in-memory `.rexc` loading, no runtime `TMPDIR`, `REX_CXX` override). |
-| **Safety & Parity** | Unified recursion limit across interpreter and VM (default `64`, max `256`, `--max-depth N`), checked integer overflow/underflow on scalars and integer tensors, safe `int + f16` promotion (`f32`/`f64`), strict HTTP/WS request header & URL validation, and directory-input rejection across CLI commands. |
+| **Execution** | Tree-walk interpreter (`rex run`), optimizing `.rexc` v3 bytecode compiler & stack VM (`rex compile`, `rex vm`, backward-compatible with v1/v2, FNV-1a checksums, constant folding, DCE), interactive step debugger (`rex debug`), profiler (`rex profile`), and standalone native executable builder (`rex build`, in-memory `.rexc` loading, no runtime `TMPDIR`, `REX_CXX` override). |
+| **Safety & Parity** | Unified recursion limit across interpreter and VM (default `64`, max `256`, `--max-depth N`), uncatchable VM instruction fuel limit (`--max-steps N`), Bacon-Rajan cycle collection (`gc_collect()`), iterative `O(1)`-stack deep-container printing/equality/teardown, exact checked `i64`/`u64` and integer-tensor arithmetic, safe `int + f16` promotion (`f32`/`f64`), strict HTTP/WS request header & URL validation, and directory-input rejection across CLI commands. |
 | **Tensors & Autograd** | 13 dtypes (`bool`, `i8`–`i64`, `u8`–`u64`, `f16`, `bf16`, `f32`, `f64`), broadcasting, tensor-scalar ops, `masked_fill` mask broadcasting, `matmul`, `bmm`, `reshape`, `transpose`, `t_slice`, `tensor_cat`/`stack`/`gather`/`scatter`, `layer_norm`, and reverse-mode autograd with `set_grad_enabled(false)`. |
 | **Deep Learning** | Declarative `model { layers { ... } }`, validated `train ... using ...` (`adam`/`sgd`, `mse`/`cross_entropy`), `infer`, `nn_sequential` + `layer_*` (Linear, Conv2D, Max/AvgPool2D, BatchNorm, Dropout, Embedding, GELU/SiLU/LeakyReLU), attention & `positional_encoding`, `adamw`/`rmsprop`, LR schedulers, and `.rexm` checkpoints. |
 | **CPU & GPU Backends** | Runtime CPUID/OSXSAVE detection (`Generic`, `SSE2`, `AVX2`, `AVX-512F`, `NEON` guards), `cpu_info()` / `cpu_set_simd()` / `cpu_set_threads()`, and `gpu_capability_matrix()` reporting (`CPU`, `CUDA`, `ROCm`, `Vulkan`, `SYCL`, `OpenCL`; optional CUDA/Vulkan builds; others report-only). |
@@ -87,9 +87,9 @@ ctest --test-dir build-cmake --output-on-failure
   cmake --build build-san && ctest --test-dir build-san --output-on-failure
   ```
 - Benchmarks are built by default as `build-cmake/rex_bench`.
-- CTest runs the unit/integration suite (`rex_tests`, 235 checks) and 12,000 deterministic fuzz rounds (`rex_fuzz`) across lexer/parser, JSON, bytecode, binary loaders, manifests, and ONNX/REXD/PPM/WAV/JSONL loaders.
+- CTest runs the unit/integration suite (`rex_tests`, 255 checks) and 12,000 deterministic fuzz rounds (`rex_fuzz`, supporting `--seed U64` and `--duration-seconds N`) across lexer/parser, JSON, bytecode, binary loaders, manifests, and ONNX/REXD/PPM/WAV/JSONL loaders.
 
-GitHub Actions runs `-DREX_WERROR=ON` builds on Ubuntu, macOS, and Windows on every push and pull request to `main`, plus Linux ASan/UBSan and a 60-second timed fuzz job.
+GitHub Actions runs `-DREX_WERROR=ON` builds on Ubuntu, macOS, and Windows on every push and pull request to `main`, plus Linux ASan/UBSan/LSan, ThreadSanitizer, and a 60-second timed fuzz job.
 
 ---
 
@@ -187,7 +187,7 @@ This demonstrates that REX's data, training, evaluation, and model-persistence p
 
 ## Release Downloads
 
-Pre-built binaries are published on the [GitHub Releases page](https://github.com/cyborgJay297/Rex-AI-native-language-/releases) (Windows x64 installer and Linux/macOS tar archives for matching version-tagged releases). Archives are unsigned and not yet tested across a broad range of distributions or hardware; build from source via [`docs/getting_started.md`](docs/getting_started.md) if an artifact is incompatible.
+Pre-built binaries are published on the [GitHub Releases page](https://github.com/cyborgJay297/Rex-AI-native-language-/releases) (Windows x64 installer, Linux/macOS tar archives, and `SHA256SUMS` starting with `v4.2.0` for matching version-tagged releases). Archives are unsigned and not yet tested across a broad range of distributions or hardware; build from source via [`docs/getting_started.md`](docs/getting_started.md) if an artifact is incompatible.
 
 ---
 
